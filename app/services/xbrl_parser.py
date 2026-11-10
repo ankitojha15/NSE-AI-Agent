@@ -133,6 +133,10 @@ class XBRLParser:
             return None
 
         if measure and measure.startswith("iso4217:"):
+            # Per-share values use the same currency prefix but must
+            # never be scaled to crore.
+            if "PerShare" in measure:
+                return value
             return round(value / CRORE, 2)
 
         return value
@@ -207,7 +211,53 @@ class XBRLParser:
 
         return data
 
-    def extract_financial_data(self, root, expected_from=None, expected_to=None):
+    @staticmethod
+    def _find_cumulative_context(contexts, expected_start, expected_end):
+        """
+        Find the shortest half-year context that ends at the target
+        period end. Some Q2 filings only publish Apr-Sep cumulative
+        figures, so the quarter must be derived by subtraction.
+        """
+        best = None
+        best_days = None
+
+        try:
+            from datetime import datetime
+        except Exception:
+            return None
+
+        for start, end in contexts.values():
+            if not start or not end or end != expected_end:
+                continue
+            if start >= expected_start:
+                continue
+
+            try:
+                days = (
+                    datetime.strptime(end, "%Y-%m-%d")
+                    - datetime.strptime(start, "%Y-%m-%d")
+                ).days + 1
+            except Exception:
+                continue
+
+            # Only a half-year cumulative period. A 12-month annual
+            # period cannot be converted to one quarter safely.
+            if not (100 < days <= 200):
+                continue
+
+            if best_days is None or days < best_days:
+                best = (start, end)
+                best_days = days
+
+        return best
+
+    def extract_financial_data(
+        self,
+        root,
+        expected_from=None,
+        expected_to=None,
+        allow_cumulative=False,
+    ):
         """
         Extract and normalize important financial metrics from XBRL.
 
@@ -222,20 +272,55 @@ class XBRLParser:
             "currency" and "unit" metadata.
         """
 
-        # Tags we care about
-        required_tags = {
-            "RevenueFromOperations": "sales",
-            "Income": "total_income",
-            "OtherIncome": "other_income",
-            "Expenses": "total_expenses",
-            "EmployeeBenefitExpense": "employee_expense",
-            "FinanceCosts": "finance_cost",
-            "DepreciationDepletionAndAmortisationExpense": "depreciation",
-            "ProfitBeforeTax": "profit_before_tax",
-            "TaxExpense": "tax",
-            "ProfitLossForPeriod": "net_profit",
-            "BasicEarningsLossPerShareFromContinuingOperations": "basic_eps",
-            "DilutedEarningsLossPerShareFromContinuingOperations": "diluted_eps"
+        # Tags we care about.
+        # Value = (metric, priority). The highest priority wins when
+        # a filing contains several tags for the same metric.
+        # This covers general companies, banks, NBFCs and insurers.
+        tag_specs = {
+            # Revenue / sales
+            "RevenueFromOperations": ("sales", 100),
+            "OperatingIncome": ("sales", 95),
+            "GrossPremiumIncome": ("sales", 90),
+            "Revenue": ("sales", 80),
+
+            # Total income (used as sales fallback for banks)
+            "Income": ("total_income", 100),
+            "TotalIncome": ("total_income", 95),
+            "InterestEarned": ("interest_earned", 100),
+
+            "OtherIncome": ("other_income", 100),
+            "Expenses": ("total_expenses", 100),
+            "EmployeeBenefitExpense": ("employee_expense", 100),
+            "FinanceCosts": ("finance_cost", 100),
+            "DepreciationDepletionAndAmortisationExpense": ("depreciation", 100),
+
+            # Profit before tax
+            "ProfitBeforeTax": ("profit_before_tax", 100),
+            "ProfitLossBeforeTax": ("profit_before_tax", 95),
+            "ProfitLossFromOrdinaryActivitiesBeforeTax": ("profit_before_tax", 90),
+
+            "TaxExpense": ("tax", 100),
+
+            # Net profit (general, bank and insurance taxonomies)
+            "ProfitLossForPeriod": ("net_profit", 100),
+            "ProfitLossForThePeriod": ("net_profit", 100),
+            "ProfitLossForPeriodFromContinuingOperations": ("net_profit", 95),
+            "ProfitLossAfterTaxAndExtraordinaryItems": ("net_profit", 90),
+            "ProfitLossAfterTax": ("net_profit", 85),
+            "ProfitLossAfterTaxesMinorityInterestAndShareOfProfitLossOfAssociates": ("net_profit", 80),
+
+            # Earnings per share
+            "BasicEarningsLossPerShareFromContinuingOperations": ("basic_eps", 100),
+            "BasicEarningsPerShareBeforeExtraordinaryItems": ("basic_eps", 95),
+            "BasicEarningsPerShareAfterExtraordinaryItems": ("basic_eps", 90),
+            "BasicEarningsLossPerShare": ("basic_eps", 85),
+            "DilutedEarningsLossPerShareFromContinuingOperations": ("diluted_eps", 100),
+            "DilutedEarningsPerShareBeforeExtraordinaryItems": ("diluted_eps", 95),
+            "DilutedEarningsPerShareAfterExtraordinaryItems": ("diluted_eps", 90),
+            "DilutedEarningsLossPerShare": ("diluted_eps", 85),
+
+            # Bank operating profit
+            "OperatingProfitBeforeProvisionAndContingencies": ("operating_profit", 100),
         }
 
         units = self._extract_units(root)
@@ -268,58 +353,100 @@ class XBRLParser:
             except Exception:
                 pass
 
-        data = {}
-        # Track which metrics we have already filled with a quarterly context
-        # so we don't overwrite them with an annual context later.
-        filled_quarterly = set()
+        def collect(start, end):
+            """Extract metrics for one exact context period."""
+            collected = {}
+            best_rank = {}
 
-        # Visit every XML element
-        for element in root.iter():
+            for element in root.iter():
 
-            # Remove namespace
-            tag = element.tag.split("}")[-1]
+                # Remove namespace
+                tag = element.tag.split("}")[-1]
 
-            if tag in required_tags:
+                spec = tag_specs.get(tag)
 
-                # Context-based filtering: prefer quarterly period
+                if spec is None:
+                    continue
+
+                metric_key, tag_priority = spec
+
+                # Context-based filtering
                 ctx_id = element.get("contextRef")
                 ctx_start, ctx_end = contexts.get(ctx_id, (None, None))
 
-                # If we know the expected filing period, only accept exact match
-                if expected_start and expected_end:
-                    if ctx_start != expected_start or ctx_end != expected_end:
+                if start and end:
+                    # Exact period only when the target period is known.
+                    if ctx_start != start or ctx_end != end:
                         continue
+                    context_rank = 2
+
+                elif ctx_start and ctx_end:
+                    # Prefer a quarterly context over an annual context.
+                    context_rank = (
+                        2 if self._is_quarterly_context(ctx_start, ctx_end) else 0
+                    )
+
                 else:
-                    # No expected period: skip annual contexts, only take quarterly
-                    if ctx_start and ctx_end and not self._is_quarterly_context(ctx_start, ctx_end):
-                        # If we already have a quarterly value for this metric, skip annual
-                        # Otherwise, allow it as fallback only if no quarterly found yet
-                        metric_key = required_tags[tag]
-                        if metric_key in filled_quarterly:
-                            continue
-                        # Check if this is annual (12 months) — skip to prefer quarterly later
-                        # But if no quarterly exists at all, we'll take it as last resort
-                        # For now, skip non-quarterly and see if quarterly comes later
-                        # To handle ordering where annual comes after quarterly, we check:
-                        # If metric already filled with quarterly, skip annual
-                        if metric_key in data:
-                            # Data already has a value — check if existing was quarterly
-                            # If current is annual and existing is quarterly, skip
-                            continue
+                    context_rank = 1
+
+                rank = (context_rank, tag_priority)
+
+                if rank < best_rank.get(metric_key, (-1, -1)):
+                    continue
 
                 value = self._to_number(element.text)
 
                 measure = units.get(element.get("unitRef"))
 
-                metric_key = required_tags[tag]
-                normalized = self._normalize_monetary(value, measure)
+                collected[metric_key] = self._normalize_monetary(value, measure)
+                best_rank[metric_key] = rank
 
-                # Track if this was a quarterly context
-                is_q = self._is_quarterly_context(ctx_start, ctx_end) if ctx_start and ctx_end else True
-                if is_q:
-                    filled_quarterly.add(metric_key)
+            return collected
 
-                data[metric_key] = normalized
+        data = collect(expected_start, expected_end)
+
+        chosen_start = expected_start
+        chosen_end = expected_end
+        is_cumulative = False
+
+        if allow_cumulative and expected_start and expected_end:
+            if (
+                data.get("sales") is None
+                or data.get("net_profit") is None
+            ):
+                cumulative = self._find_cumulative_context(
+                    contexts, expected_start, expected_end
+                )
+
+                if cumulative:
+                    cum_start, cum_end = cumulative
+                    cum_data = collect(cum_start, cum_end)
+
+                    if (
+                        cum_data.get("sales") is not None
+                        or cum_data.get("net_profit") is not None
+                    ):
+                        data = cum_data
+                        chosen_start = cum_start
+                        chosen_end = cum_end
+                        is_cumulative = True
+
+        # ---------------------------------------------------------
+        # Sales fallback for banks and insurers
+        # ---------------------------------------------------------
+
+        if data.get("sales") is None:
+            if data.get("total_income") is not None:
+                data["sales"] = data["total_income"]
+            elif data.get("interest_earned") is not None:
+                data["sales"] = round(
+                    data["interest_earned"]
+                    + (data.get("other_income") or 0),
+                    2,
+                )
+
+        if data.get("sales") is not None:
+            data["revenue"] = data["sales"]
 
         # ---------------------------------------------------------
         # Calculate derived financial metrics
@@ -348,9 +475,12 @@ class XBRLParser:
             )
 
         # Operating Profit
-        # Remove non-operating income
+        # Remove non-operating income. Keep a value that came
+        # directly from the filing (for example a bank's operating
+        # profit before provisions).
         if (
-            data.get("ebitda") is not None
+            data.get("operating_profit") is None
+            and data.get("ebitda") is not None
             and other_income is not None
         ):
             data["operating_profit"] = round(
@@ -405,5 +535,21 @@ class XBRLParser:
         data["unit"] = "crore"
 
         data["conversion_factor"] = CRORE
+
+        if chosen_start and chosen_end:
+            data["period_from"] = chosen_start
+            data["period_to"] = chosen_end
+
+            try:
+                from datetime import datetime
+
+                data["period_days"] = (
+                    datetime.strptime(chosen_end, "%Y-%m-%d")
+                    - datetime.strptime(chosen_start, "%Y-%m-%d")
+                ).days + 1
+            except Exception:
+                pass
+
+        data["is_cumulative"] = is_cumulative
 
         return data
