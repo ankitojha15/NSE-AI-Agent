@@ -33,6 +33,19 @@ class FinancialResultRepository:
             .first()
         )
 
+    def existing_seq_numbers(self, seq_numbers):
+        """Return the subset of sequence numbers already stored."""
+        if not seq_numbers:
+            return set()
+
+        rows = (
+            self.db.query(FinancialResult.seq_number)
+            .filter(FinancialResult.seq_number.in_(seq_numbers))
+            .all()
+        )
+
+        return {row[0] for row in rows}
+
     def create(self, result_data: dict):
         """
         Store a new integrated financial result.
@@ -60,12 +73,16 @@ class FinancialResultRepository:
 
             return existing
 
-        from_date, to_date = get_quarter_dates(
-        result_data.get("qe_Date")
-        )
+        qe_date = result_data.get("qe_Date")
 
-        result_data["fromDate"] = from_date
-        result_data["toDate"] = to_date
+        if qe_date:
+            from_date, to_date = get_quarter_dates(qe_date)
+            result_data["fromDate"] = from_date
+            result_data["toDate"] = to_date
+        else:
+            # Some legacy records carry only explicit period dates.
+            from_date = result_data.get("fromDate")
+            to_date = result_data.get("toDate")
 
         result = FinancialResult(
             seq_number=seq_number,
@@ -82,8 +99,6 @@ class FinancialResultRepository:
 
         self.db.add(result)
 
-        print("DB INSERT START:", seq_number)
-
         try:
             self.db.commit()
         except IntegrityError:
@@ -92,11 +107,7 @@ class FinancialResultRepository:
             self.db.rollback()
             return self.get_by_seq_number(seq_number)
 
-        print("DB COMMIT COMPLETE:", seq_number)
-
         self.db.refresh(result)
-
-        print("DB REFRESH COMPLETE:", seq_number)
 
         return result
 
@@ -178,7 +189,7 @@ class FinancialResultRepository:
                 FinancialResult.symbol == symbol
             )
             .order_by(
-                FinancialResult.filing_date.desc()
+                FinancialResult.id.desc()
             )
             .all()
         )
@@ -200,7 +211,7 @@ class FinancialResultRepository:
                 FinancialResult.symbol == symbol
             )
             .order_by(
-                FinancialResult.filing_date.desc()
+                FinancialResult.id.desc()
             )
             .all()
         )
@@ -232,7 +243,7 @@ class FinancialResultRepository:
                 FinancialResult.symbol == symbol
             )
             .order_by(
-                FinancialResult.filing_date.desc()
+                FinancialResult.id.desc()
             )
             .first()
         )
@@ -248,7 +259,7 @@ class FinancialResultRepository:
                 FinancialResult.symbol == symbol
             )
             .order_by(
-                FinancialResult.filing_date.desc()
+                FinancialResult.id.desc()
             )
             .offset(1)
             .first()

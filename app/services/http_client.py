@@ -1,3 +1,5 @@
+import time
+
 import requests
 
 
@@ -49,7 +51,7 @@ class HTTPClient:
 
         last_exception = None
 
-        for attempt in range(3):
+        for attempt in range(4):
 
             try:
                 response = self.session.get(
@@ -58,17 +60,30 @@ class HTTPClient:
                     timeout=30
                 )
 
+                # NSE rate-limits bursts. Back off and retry.
+                if response.status_code in (403, 429):
+                    last_exception = requests.exceptions.HTTPError(
+                        f"{response.status_code} rate limited", response=response
+                    )
+                    time.sleep(2 * (attempt + 1))
+                    continue
+
                 response.raise_for_status()
 
                 return response
 
-            except requests.exceptions.ConnectionError as e:
+            except (
+                requests.exceptions.ConnectionError,
+                requests.exceptions.Timeout,
+            ) as e:
 
                 last_exception = e
 
                 print(
                     f"CONNECTION FAILED | "
-                    f"ATTEMPT: {attempt + 1}/3"
+                    f"ATTEMPT: {attempt + 1}/4"
                 )
+
+                time.sleep(1 * (attempt + 1))
 
         raise last_exception
