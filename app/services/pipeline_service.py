@@ -34,17 +34,13 @@ from app.services.financial_analysis_service import FinancialAnalysisService
 from app.services.financial_contract_service import (
     FinancialAnalysisContractService,
 )
+from app.services.feed_sync_service import FeedSyncService
 from app.services.financial_insight_service import FinancialInsightService
 from app.services.nse_service import NseService
-from app.services.one_year_pipeline_service import OneYearPipelineService
 from app.services.telegram_service import TelegramService
 from app.services.vector_service import VectorService
-from app.services.xbrl_parser import XBRLParser
-from app.services.xbrl_service import XBRLService
 from app.utils.logger import logger
 from app.workflows.analysis_workflow import AnalysisWorkflow
-
-MIN_QUARTERS = 4
 
 
 class PipelineService:
@@ -78,7 +74,7 @@ class PipelineService:
             ai_service=ai_service,
         )
 
-        self.one_year_service = OneYearPipelineService(self.nse_service, db)
+        self.feed_sync = FeedSyncService(db, nse_service=self.nse_service)
         self.analysis_service = FinancialAnalysisService(db)
         self.insight_service = FinancialInsightService()
         self.financial_repo = FinancialResultRepository(db)
@@ -292,56 +288,20 @@ class PipelineService:
     # ----------------------------------------------------------
 
     def _extract_financial_data(self):
+        """
+        XBRL parsing is deferred to the per-company stage.
+
+        The feed sync stores metadata for every filing. Parsing every
+        filing would download thousands of files per run. The pipeline
+        only needs the latest, previous and YoY quarters, so
+        FeedSyncService.ensure_company parses exactly those three.
+        """
         counts = {"attempted": 0, "updated": 0, "skipped": 0, "failed": 0}
-
-        xbrl_service = XBRLService()
-        parser = XBRLParser()
-
-        for record in self._filings:
-            seq_id = record.get("seq_Id") or record.get("seqNumber")
-
-            if not seq_id or not record.get("xbrl"):
-                counts["skipped"] += 1
-                continue
-
-            existing = self.financial_repo.get_by_seq_number(seq_id)
-
-            if not existing or existing.financial_data:
-                counts["skipped"] += 1
-                continue
-
-            counts["attempted"] += 1
-
-            try:
-                xml = xbrl_service.download_xbrl(record["xbrl"])
-                root = parser.parse(xml)
-                financial_data = parser.extract_financial_data(
-                    root,
-                    expected_from=record.get("fromDate"),
-                    expected_to=record.get("toDate"),
-                )
-
-                self.financial_repo.update_financial_data(
-                    seq_id, financial_data
-                )
-
-                counts["updated"] += 1
-
-            except Exception:
-                logger.exception(
-                    "PIPELINE STAGE | extract_financial_data | "
-                    "xbrl failed | symbol: %s | seq: %s",
-                    record.get("symbol"),
-                    seq_id,
-                )
-                counts["failed"] += 1
 
         self._stage_log(
             "extract_financial_data",
-            attempted=counts["attempted"],
-            updated=counts["updated"],
-            skipped=counts["skipped"],
-            failed=counts["failed"],
+            status="deferred_to_company_stage",
+            filings=len(self._filings),
         )
 
         return counts
@@ -351,12 +311,27 @@ class PipelineService:
     # ----------------------------------------------------------
 
     def _candidate_symbols(self):
+        # Include every NSE listed company (from Company table) plus any
+        # symbol seen in the recent filings feed, so QoQ can be computed
+        # for any stock available on NSE, even if not yet in our DB.
         symbols = set()
 
+        # From recent filings (fast, covers most active companies)
         for record in self._filings:
             symbol = record.get("symbol")
             if symbol:
                 symbols.add(symbol)
+
+        # From Company master (covers every NSE stock, even those with no recent filing in the 50-page feed)
+        try:
+            from app.models.company import Company
+            # self.db may be None in check_production, handle gracefully
+            if self.db is not None:
+                for (sym,) in self.db.query(Company.symbol).all():
+                    if sym:
+                        symbols.add(sym)
+        except Exception:
+            pass
 
         return sorted(symbols)
 
@@ -404,35 +379,44 @@ class PipelineService:
             "error": None,
         }
 
-        # Stage 5 - four-quarter eligibility with automatic backfill
+        # Stage 5 - prepare the exact comparison quarters
+        # The full feed sync stores the metadata. Here we parse the
+        # three quarters that the comparison needs (latest, previous,
+        # same quarter last year).
         try:
-            quarters = self.one_year_service.ensure_company_quarters(
-                symbol,
-                min_quarters=MIN_QUARTERS,
-                max_pages=max_pages,
-                filing_records=self._filings,
-            )
-
+            prepared = self.feed_sync.ensure_company(symbol)
         except Exception:
             logger.exception(
-                "PIPELINE COMPANY | %s | stage: four_quarter_eligibility | "
-                "status: failed",
+                "PIPELINE COMPANY | %s | stage: prepare_quarters | status: failed",
                 symbol,
             )
-            result["error"] = "four-quarter eligibility check failed"
+            result["error"] = "quarter preparation failed"
             return result
 
-        result["quarter_count"] = quarters.get("quarter_count")
-        result["backfilled"] = quarters.get("backfilled")
+        targets = self.feed_sync.select_target_quarters(symbol)
+        quarter_count = sum(
+            1 for key in ("latest", "previous", "yoy") if targets.get(key)
+        )
+        ready_count = prepared.get("ready", 0)
 
-        if not quarters.get("eligible"):
+        result["quarter_count"] = quarter_count
+        result["ready_quarters"] = ready_count
+        result["backfilled"] = prepared.get("parsed", 0)
+        result["basis"] = targets.get("basis")
+
+        if ready_count < 3:
             self._stage_log(
-                "four_quarter_eligibility",
+                "quarter_eligibility",
                 symbol=symbol,
                 status="insufficient_quarters",
-                quarter_count=quarters.get("quarter_count"),
+                quarter_count=quarter_count,
+                ready_quarters=ready_count,
             )
             result["status"] = "insufficient_quarters"
+            result["error"] = (
+                "latest, previous quarter and same quarter last year "
+                "must each have usable sales and net profit"
+            )
             return result
 
         # Stages 6-9 - metrics, contract, AI workflow, persistence
@@ -450,9 +434,6 @@ class PipelineService:
             )
             result["error"] = "analysis stages failed"
             return result
-
-        result["quarter_count"] = quarters.get("quarter_count")
-        result["backfilled"] = quarters.get("backfilled")
         result["qoq_metrics"] = len(analysis.get("qoq") or {})
         result["yoy_metrics"] = len(analysis.get("yoy") or {})
         result["contract_completeness"] = {
