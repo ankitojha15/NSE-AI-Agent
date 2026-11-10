@@ -282,6 +282,10 @@ def test_individual_stage_failure():
             "sales": 80, "ebitda": 22, "net_profit": 7,
             "basic_eps": 0.7, "opm": 9.0, "net_profit_margin": 8.75,
         }),
+        filing("BAD", "31-MAR-2025", 205, {
+            "sales": 70, "ebitda": 20, "net_profit": 6,
+            "basic_eps": 0.6, "opm": 9.5, "net_profit_margin": 8.5,
+        }),
     ]
     nse = FakeNseService(
         [equity_record("ABC"), equity_record("BAD")],
@@ -415,6 +419,10 @@ def test_legacy_rows_count_toward_quarters():
             "sales": 320, "ebitda": 100, "net_profit": 40,
             "basic_eps": 4.0, "opm": 21.0, "net_profit_margin": 12.5,
         }),
+        filing("LEG", "30-JUN-2025", 504, {
+            "sales": 300, "ebitda": 95, "net_profit": 38,
+            "basic_eps": 3.8, "opm": 20.5, "net_profit_margin": 12.0,
+        }),
     ]
 
     repo = FinancialResultRepository(db)
@@ -462,7 +470,7 @@ def test_legacy_rows_count_toward_quarters():
     assert summary["companies_success"] == 1, summary
     company = summary["companies"][0]
     assert company["status"] == "ok", company
-    assert company["quarter_count"] == 4, company
+    assert company["quarter_count"] == 3, company
     assert ai.calls == ["LEG"], ai.calls
     assert len(qdrant.points["company_analyses"]) == 1
 

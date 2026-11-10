@@ -2,31 +2,25 @@ from app.database.database import SessionLocal
 from app.services.financial_analysis_service import FinancialAnalysisService
 
 
-# ---------------------------------------------------------
-# Create database session
-# ---------------------------------------------------------
-db = SessionLocal()
+def main():
+    db = SessionLocal()
 
-# ---------------------------------------------------------
-# Create financial analysis service
-# ---------------------------------------------------------
-service = FinancialAnalysisService(db)
+    try:
+        service = FinancialAnalysisService(db)
+        analysis = service.compare_latest_results("TCS")
 
-# ---------------------------------------------------------
-# Analyze TCS
-# ---------------------------------------------------------
-analysis = service.analyze_company("TCS")
+        print("\n==============================")
+        print("TCS FINANCIAL ANALYSIS")
+        print("==============================")
+        print("Basis:", analysis.get("basis"))
+        print("Periods:", analysis.get("periods"))
+        print("QoQ metrics:", len(analysis.get("qoq") or {}))
+        print("YoY metrics:", len(analysis.get("yoy") or {}))
+        print("Latest:", analysis.get("latest"))
 
-# ---------------------------------------------------------
-# Print the complete analysis result
-# ---------------------------------------------------------
-print("\n==============================")
-print("TCS FINANCIAL ANALYSIS")
-print("==============================")
+    finally:
+        db.close()
 
-print(analysis)
 
-# ---------------------------------------------------------
-# Close database connection
-# ---------------------------------------------------------
-db.close()
+if __name__ == "__main__":
+    main()

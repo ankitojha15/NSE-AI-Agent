@@ -127,13 +127,14 @@ def main():
 
     print("  OK -> gap prevents mismatched QoQ; YoY still valid")
 
-    # Insufficient quarters (only one filing)
+    # Only one quarter: return the latest quarter with empty comparisons.
     db = make_db()
     seed(db, [full_quarters()[0]])
     analysis = FinancialAnalysisService(db).compare_latest_results("ABC")
     assert analysis["qoq"] == {} and analysis["yoy"] == {}
-    assert "message" in analysis
-    print("  OK -> <2 quarters returns graceful empty result")
+    assert analysis["latest"] != {}
+    assert analysis["periods"]["latest"] is not None
+    print("  OK -> one quarter returns latest with empty comparisons")
     db.close()
 
     # ========== 4. MISSING METRIC ==========
@@ -171,6 +172,21 @@ def main():
 
     print("  OK -> zero previous value never divides by zero")
 
+    # ========== 5b. NEGATIVE PREVIOUS VALUE ==========
+    print("== 5b. NEGATIVE PREVIOUS VALUE ==")
+    db = make_db()
+    filings = full_quarters()
+    next(f for f in filings if f["seq_Id"] == "102")["financial_data"]["net_profit"] = -25
+    seed(db, filings)
+    analysis = FinancialAnalysisService(db).compare_latest_results("ABC")
+
+    assert analysis["qoq"]["net_profit"]["latest"] == 60.0
+    assert analysis["qoq"]["net_profit"]["previous"] == -25.0
+    assert analysis["qoq"]["net_profit"]["growth_percent"] is None
+
+    print("  OK -> negative previous value reports no growth percent")
+    db.close()
+
     # Non-numeric previous value
     db = make_db()
     filings = full_quarters()
@@ -203,11 +219,13 @@ def main():
     analysis = FinancialAnalysisService(db).compare_latest_results("ABC")
 
     # Corrupt latest quarter excluded -> Q3 FY26 becomes latest.
+    # No approximate YoY is used. The comparison stays empty.
     assert analysis["latest_seq"] == "102", analysis
     assert analysis["qoq"] != {}, analysis["qoq"]
     assert analysis["yoy"] == {}, analysis["yoy"]
+    assert analysis["yoy_search_exhausted"] is True
 
-    print("  OK -> invalid reporting periods excluded")
+    print("  OK -> invalid periods excluded; no approximate YoY")
     db.close()
 
     # ========== 7. MULTIPLE COMPANIES ==========
@@ -226,7 +244,7 @@ def main():
     assert a["symbol"] == "ABC" and a["qoq"] != {} and a["yoy"] != {}
     assert z["symbol"] == "ZZZ" and z["qoq"] == {} and z["yoy"] == {}
     assert a["qoq"]["sales"]["latest"] == 400.0
-    assert z["latest"] == {}  # insufficient data -> graceful empty result
+    assert z["latest"] != {}  # one quarter -> latest only, no comparison
 
     print("  OK -> companies compared independently")
     db.close()
@@ -235,4 +253,11 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    from unittest.mock import patch
+
+    with patch.object(
+        FinancialAnalysisService,
+        "_yoy_historical_lookup",
+        return_value=None,
+    ):
+        main()

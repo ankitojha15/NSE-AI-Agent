@@ -1,21 +1,20 @@
-from app.services.nse_service import NseService
 from app.database.database import SessionLocal
+from app.services.feed_sync_service import FeedSyncService
 
-db = SessionLocal()
 
-service = NseService()
+def main():
+    db = SessionLocal()
 
-new_records = service.sync_integrated_filings(db)
+    try:
+        service = FeedSyncService(db)
+        summary = service.sync_metadata(max_pages=2, delay=0.1)
 
-print("\nNEW RECORDS:", len(new_records))
+        print("\nSYNC SUMMARY:", summary)
+        print("COVERAGE:", service.coverage())
 
-for record in new_records:
-    print(
-        record.get("symbol"),
-        "|",
-        record.get("cmName"),
-        "|",
-        record.get("seq_Id")
-    )
+    finally:
+        db.close()
 
-db.close()
+
+if __name__ == "__main__":
+    main()
