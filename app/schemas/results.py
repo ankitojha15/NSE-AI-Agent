@@ -41,6 +41,8 @@ class ComparisonResponse(BaseModel):
     """QoQ / YoY comparison for the latest quarter."""
 
     symbol: str
+    basis: str | None = None
+    basis_mixed: bool = False
     latest_seq: str | None = None
     latest_date: str | None = None
     previous_seq: str | None = None
@@ -55,6 +57,11 @@ class ComparisonResponse(BaseModel):
     same_quarter_last_year: dict = Field(default_factory=dict)
 
     periods: ComparisonPeriods = Field(default_factory=ComparisonPeriods)
+
+    qoq_search_exhausted: bool = False
+    qoq_search_reason: str | None = None
+    yoy_search_exhausted: bool = False
+    yoy_search_reason: str | None = None
 
 
 class InsightsResponse(BaseModel):
