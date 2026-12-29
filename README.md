@@ -23,10 +23,13 @@ The system reads NSE integrated filings, parses XBRL data, computes QoQ and YoY 
 - Consolidated data is preferred. Standalone data is the fallback.
 - No approximate period is used. Missing data returns "not available" with a reason.
 - When a Q2 filing publishes only Apr-Sep cumulative figures, the quarter is derived as H1 minus Q1. The row is marked `derived_from_cumulative`.
-- When a filing labels a quarter-only value as Apr-Sep and the value is less than 1.2 times Q1, the value is used directly and marked `mislabelled_cumulative`.
+- Sales size never determines period length. EPS is omitted from H1 subtraction because share counts can change.
+- If the historical filing is missing or unusable, exact previous-quarter and prior-year columns in the latest XBRL can supply the comparison. The API lists these in `embedded_periods` and reports the source filing sequence.
+- The scheduler checks NSE history for missing comparison periods. It retries missing periods on later runs.
 - A cumulative period is never compared against a quarterly period.
 - `growth_percent` is `null` when the previous value is zero or negative. The raw latest and previous values are still returned.
-- `basis_mixed=true` means at least one comparison uses a different reporting basis. Treat those comparisons with care.
+- `basis_mixed=true` flags a different reporting basis. The affected comparison is withheld. Automated reports require sales and net profit for all three periods on the same basis.
+- Revised filings are ranked by publication time and numeric sequence, independent of insertion order.
 
 ## Setup
 
@@ -59,6 +62,18 @@ Apply database migrations:
 ```bash
 python -m alembic upgrade head
 ```
+
+## Get the latest comparisons
+
+After migrations, run one automated pass for all symbols. This requires MySQL and NSE access. Only `DATABASE_URL` is required in the environment for this mode.
+
+```bash
+python -m app.scripts.compare_results > quarterly-results.json
+```
+
+For a smoke test, add `--limit 5` before the redirection. The limit applies to companies processed after feed sync. This command updates filing records and writes JSON to stdout. It skips AI, Qdrant and Telegram. A nonzero exit indicates a failed stage or no complete comparison.
+
+Check `companies_success`, `companies_insufficient` and `companies_failed`. Each company has a status. Its `comparison` contains dates, filing IDs, latest metrics, QoQ, YoY and reasons for unavailable comparisons. A partial comparison stays visible. For a September 2026 filing, the expected comparison periods end in June 2026 and September 2025.
 
 ## Sync commands
 
@@ -113,7 +128,7 @@ Endpoints:
 
 ## Scheduler
 
-Run the automated pipeline:
+Configure the AI provider and optional integrations first. The scheduler starts immediately. It reuses saved AI results for identical financial inputs and checks Telegram delivery by filing ID.
 
 ```bash
 python -m app.scheduler.nse_scheduler
@@ -125,10 +140,11 @@ Check production configuration:
 python -m app.scheduler.check_production
 ```
 
-## Tests
+## Offline comparison tests
+
+Run the focused suite with SQLite and mocked external services. Some other top-level scripts contact live services when imported.
 
 ```bash
-python -m pytest -q --ignore=test_xbrl.py --ignore=test_parser.py --ignore=test_infy_xbrl.py
+python -m pip install pytest httpx
+DATABASE_URL=sqlite:// python -m pytest -q test_quarter_reporting.py test_pipeline.py test_feed_sync.py test_correction_phase.py
 ```
-
-Most tests use in-memory databases and mocks. The three ignored files download live NSE files and can fail when NSE rate-limits requests (HTTP 403).
