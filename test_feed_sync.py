@@ -65,8 +65,29 @@ def test_target_quarters_and_basis():
     assert analysis["basis"] == "Consolidated"
     assert analysis["basis_mixed"] is True  # YoY has only standalone
     assert analysis["qoq"] != {}
-    assert analysis["yoy"] != {}
+    assert analysis["yoy"] == {}
+    assert "reporting basis" in analysis["yoy_search_reason"]
 
+    db.close()
+
+
+def test_revision_order_is_independent_of_insert_order():
+    db = make_db()
+    revised = filing("ABC", "30-Jun-2026", 100, {"sales": 120, "net_profit": 12}, "Yes")
+    original = filing("ABC", "30-Jun-2026", 99, {"sales": 105, "net_profit": 11}, "Yes")
+    original["creation_Date"] = "09-Aug-2026 12:00:00"
+    seed(db, [
+        revised, original,
+        filing("ABC", "30-Jun-2026", 101, {"sales": 80, "net_profit": 8}, "No"),
+        filing("ABC", "31-Mar-2026", 80, {"sales": 100, "net_profit": 10}),
+        filing("ABC", "30-Jun-2025", 50, {"sales": 60, "net_profit": 6}),
+    ])
+    targets = FeedSyncService(db).select_target_quarters("ABC")
+    assert targets["latest"][0].seq_number == "100"
+    analysis = FinancialAnalysisService(db).compare_latest_results("ABC")
+    assert analysis["basis"] == "Consolidated"
+    assert analysis["qoq"]["sales"]["growth_percent"] == 20
+    assert analysis["yoy"]["sales"]["growth_percent"] == 100
     db.close()
 
 
@@ -178,13 +199,12 @@ def test_cumulative_quarter_derivation():
 
     assert quarter["sales"] == 600.0
     assert quarter["net_profit"] == 60.0
-    assert quarter["basic_eps"] == 6.0
+    assert "basic_eps" not in quarter
     assert quarter.get("mislabelled_cumulative") is None
 
 
-def test_mislabelled_cumulative_used_directly():
-    # A quarter-only value labelled as Apr-Sep. It is close to Q1,
-    # so subtracting Q1 would give a meaningless near-zero result.
+def test_low_growth_does_not_reclassify_half_year():
+    # A sharp Q2 decline is possible. Never infer duration from sales.
     cumulative = {
         "sales": 410.0,
         "net_profit": 41.0,
@@ -195,9 +215,8 @@ def test_mislabelled_cumulative_used_directly():
 
     quarter = FeedSyncService._subtract_quarters(cumulative, previous)
 
-    assert quarter["sales"] == 410.0
-    assert quarter["net_profit"] == 41.0
-    assert quarter["mislabelled_cumulative"] is True
+    assert quarter["sales"] == 10.0
+    assert quarter["net_profit"] == 1.0
 
 
 def test_cumulative_xbrl_period_is_flagged():
@@ -272,7 +291,7 @@ if __name__ == "__main__":
     test_no_approximate_yoy()
     test_full_sync_reads_oldest_page_first()
     test_cumulative_quarter_derivation()
-    test_mislabelled_cumulative_used_directly()
+    test_low_growth_does_not_reclassify_half_year()
     test_cumulative_xbrl_period_is_flagged()
     test_bank_xbrl_tags()
     print("ALL FEED SYNC TESTS PASSED")
