@@ -38,6 +38,7 @@ from app.services.financial_contract_service import (
 from app.services.feed_sync_service import FeedSyncService
 from app.services.financial_insight_service import FinancialInsightService
 from app.services.nse_service import NseService
+from app.services.report_quality import quarter_end, review_reasons
 from app.services.telegram_service import TelegramService
 from app.services.vector_service import VectorService
 from app.utils.logger import logger
@@ -111,6 +112,7 @@ class PipelineService:
             "companies_success": 0,
             "companies_insufficient": 0,
             "companies_failed": 0,
+            "companies_review": 0,
         }
 
         # Stage 1 - sync listed companies
@@ -120,6 +122,8 @@ class PipelineService:
         summary["stages"]["sync_companies"] = (
             company_sync if company_sync_err is None else company_sync_err
         )
+
+        self.identity_conflicts = set((company_sync or {}).get("conflicts", []))
 
         # Stage 2 - discover integrated filings
         filings, filings_err = self._run_stage(
@@ -151,6 +155,11 @@ class PipelineService:
         # A failed discovery must not publish stale reports as fresh results.
         symbols = [] if filings_err or store_err else self._candidate_symbols()
 
+        # Determine the reporting cycle before applying any smoke-test limit.
+        dates = (quarter_end(r.get("qe_Date") or r.get("toDate")) for r in self._filings)
+        self.target_end = max(filter(None, dates), default=None)
+        summary["target_quarter_end"] = self.target_end.isoformat() if self.target_end else None
+
         if max_companies is not None:
             symbols = symbols[:max_companies]
 
@@ -162,6 +171,8 @@ class PipelineService:
 
             if company["status"] == "ok":
                 summary["companies_success"] += 1
+            elif company["status"] == "needs_review":
+                summary["companies_review"] += 1
             elif company["status"] == "insufficient_quarters":
                 summary["companies_insufficient"] += 1
             else:
@@ -390,6 +401,11 @@ class PipelineService:
             "error": None,
         }
 
+        if symbol in self.identity_conflicts:
+            result.update(status="needs_review", review_reasons=["isin_conflict"],
+                          error="Ambiguous company identity in the NSE master")
+            return result
+
         if symbol in self._failed_symbols:
             result["error"] = "Filing storage failed. Skipped to avoid a stale report."
             return result
@@ -399,6 +415,9 @@ class PipelineService:
         # three quarters that the comparison needs (latest, previous,
         # same quarter last year).
         try:
+            current = self.feed_sync.select_target_quarters(symbol)["latest"]
+            if current and self.target_end and current[2] < self.target_end:
+                self.analysis_service.recover_latest(symbol, self.target_end, self.nse_service)
             prepared = self.feed_sync.ensure_company(symbol)
             targets = self.feed_sync.select_target_quarters(symbol)
             if prepared["ready"] < 3 and self.analysis_service.backfill_missing_quarters(
@@ -444,6 +463,11 @@ class PipelineService:
         # Stages 6-9 - metrics, contract, AI workflow, persistence
         try:
             analysis = self._metrics_and_insights(symbol)
+            reasons = review_reasons(analysis, self.target_end)
+            if (ready_count == 3 and any("sales_ratio" in reason for reason in reasons)
+                    and self.feed_sync.refresh_comparatives(targets["latest"])):
+                analysis = self._metrics_and_insights(symbol)
+                reasons = review_reasons(analysis, self.target_end)
             if comparisons_only:
                 result["comparison"] = {
                     key: analysis.get(key) for key in (
@@ -457,6 +481,10 @@ class PipelineService:
                 result["error"] = (analysis.get("qoq_search_reason")
                                    or analysis.get("yoy_search_reason")
                                    or "Incomplete quarterly comparisons")
+                return result
+            if reasons:
+                result.update(status="needs_review", review_reasons=reasons,
+                              error=", ".join(reasons))
                 return result
             if comparisons_only:
                 result["status"] = "ok"
