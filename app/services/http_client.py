@@ -34,7 +34,7 @@ class HTTPClient:
             )
         }
 
-    def get(self, url: str):
+    def get(self, url: str, *, attempts=4, timeout=30):
         """
         Sends an HTTP GET request with retry support.
 
@@ -51,13 +51,13 @@ class HTTPClient:
 
         last_exception = None
 
-        for attempt in range(4):
+        for attempt in range(attempts):
 
             try:
                 response = self.session.get(
                     url,
                     headers=self.headers,
-                    timeout=30
+                    timeout=timeout
                 )
 
                 # NSE rate-limits bursts. Back off and retry.
@@ -65,7 +65,8 @@ class HTTPClient:
                     last_exception = requests.exceptions.HTTPError(
                         f"{response.status_code} rate limited", response=response
                     )
-                    time.sleep(2 * (attempt + 1))
+                    if attempt + 1 < attempts:
+                        time.sleep(2 * (attempt + 1))
                     continue
 
                 response.raise_for_status()
@@ -80,10 +81,10 @@ class HTTPClient:
                 last_exception = e
 
                 print(
-                    f"CONNECTION FAILED | "
-                    f"ATTEMPT: {attempt + 1}/4"
+                    f"{type(e).__name__} | attempt {attempt + 1}/{attempts}", flush=True
                 )
 
-                time.sleep(1 * (attempt + 1))
+                if attempt + 1 < attempts:
+                    time.sleep(attempt + 1)
 
         raise last_exception
