@@ -34,7 +34,7 @@ def equity_record(symbol):
         "symbol": symbol,
         "company_name": symbol + " Limited",
         "series": "EQ",
-        "isin": "IN0000000000",
+        "isin": f"IN{symbol:0>10}",
     }
 
 
