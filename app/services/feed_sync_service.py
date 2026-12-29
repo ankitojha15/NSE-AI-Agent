@@ -35,7 +35,7 @@ from app.services.nse_service import NseService
 from app.services.xbrl_parser import XBRLParser
 from app.services.xbrl_service import XBRLService
 from app.utils.logger import logger
-from app.utils.quarter_utils import derive_period, quarter_label
+from app.utils.quarter_utils import derive_period, exact_column, filing_order, quarter_label, reporting_basis
 
 
 DATE_FORMATS = ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d")
@@ -46,14 +46,12 @@ DATE_FORMATS = ("%d-%b-%Y", "%d-%m-%Y", "%Y-%m-%d")
 _thread_local = threading.local()
 
 # Flow metrics can be converted from a cumulative period to a single
-# quarter by subtracting the previous quarter. EPS is reported per
-# period and is also subtractable.
+# quarter by subtraction. EPS can have different share denominators.
 FLOW_METRICS = (
     "sales", "revenue", "total_income", "interest_earned",
     "other_income", "total_expenses", "employee_expense",
     "finance_cost", "depreciation", "profit_before_tax", "tax",
     "ebitda", "operating_profit", "net_profit",
-    "basic_eps", "diluted_eps",
 )
 
 
@@ -72,6 +70,7 @@ class FeedSyncService:
         self.xbrl = xbrl_service or XBRLService()
         self.parser = parser or XBRLParser()
         self.repository = FinancialResultRepository(db)
+        self.failed_downloads = set()
 
     # ------------------------------------------------------------------
     # Metadata sync
@@ -221,21 +220,15 @@ class FeedSyncService:
         if not from_date or not to_date:
             return False
         days = (to_date - from_date).days + 1
-        return 80 <= days <= 100
+        return (from_date.day == 1 and from_date.month in (1, 4, 7, 10)
+                and to_date.day == calendar.monthrange(to_date.year, to_date.month)[1]
+                and 89 <= days <= 92)
 
     @staticmethod
     def _basis_of(row):
-        value = (
-            row.consolidated
-            or (row.raw_data or {}).get("consolidated")
-            or ""
-        ).strip().lower()
-
-        if "non-consolidated" in value or "standalone" in value:
-            return "Standalone"
-        if "consolidated" in value:
-            return "Consolidated"
-        return "Unknown"
+        return reporting_basis(
+            row.consolidated or (row.raw_data or {}).get("consolidated")
+        )
 
     def _quarter_index(self, symbol: str):
         """Return {(from_date, to_date): {basis: row}} for a symbol."""
@@ -259,7 +252,7 @@ class FeedSyncService:
 
             current = bucket.get(basis)
 
-            if current is None or (row.id or 0) > (current.id or 0):
+            if current is None or filing_order(row.raw_data) > filing_order(current.raw_data):
                 bucket[basis] = row
 
         return index
@@ -317,9 +310,27 @@ class FeedSyncService:
             self._shift_month(to_date, -12),
         )
 
+        # Prefer a complete standalone series over mixing reporting bases.
+        latest_data = self._as_dict(latest.financial_data)
+        keys = {"previous": previous_key, "yoy": yoy_key}
+        if (preferred_basis == "Consolidated" and "Standalone" in latest_bucket
+                and all("Standalone" in index.get(period, {}) for period in keys.values())
+                and any("Consolidated" not in index.get(period, {})
+                        and not exact_column(latest_data, name, *period)
+                        for name, period in keys.items())):
+            preferred_basis = "Standalone"
+            latest = latest_bucket[preferred_basis]
+            latest_data = self._as_dict(latest.financial_data)
+
+        embedded = {
+            name: column for name, period in keys.items()
+            if (column := exact_column(latest_data, name, *period))
+        }
+
         return {
             "symbol": symbol,
             "basis": preferred_basis,
+            "embedded": embedded,
             "latest": (latest, from_date, to_date),
             "previous": (
                 (self._choose(index.get(previous_key), preferred_basis),
@@ -380,7 +391,7 @@ class FeedSyncService:
         if not url or url.rstrip("/").endswith("/-") or "example.com" in url:
             return False
 
-        if not data:
+        if not data or data.get("mislabelled_cumulative"):
             return True
 
         # A parse was already attempted and the filing has no usable
@@ -419,7 +430,7 @@ class FeedSyncService:
         return False
 
     def _parse_row(self, row, from_date, to_date):
-        if not row.xbrl_url:
+        if not row.xbrl_url or row.xbrl_url in self.failed_downloads:
             return None
 
         # Test fixtures use example.com. Never call the network for them.
@@ -430,12 +441,7 @@ class FeedSyncService:
             xml = self.xbrl.download_xbrl(row.xbrl_url)
             root = self.parser.parse(xml)
 
-            data = self.parser.extract_financial_data(
-                root,
-                expected_from=from_date.strftime("%d-%b-%Y"),
-                expected_to=to_date.strftime("%d-%b-%Y"),
-                allow_cumulative=True,
-            )
+            data = self.parser.extract_with_comparatives(root, from_date, to_date)
 
             if not isinstance(data, dict):
                 return None
@@ -457,6 +463,7 @@ class FeedSyncService:
             return data
 
         except Exception:
+            self.failed_downloads.add(row.xbrl_url)
             logger.warning(
                 "XBRL PARSE FAILED | symbol=%s | seq=%s",
                 row.symbol,
@@ -475,35 +482,15 @@ class FeedSyncService:
         if not cumulative or not previous:
             return None
 
-        cum_sales = cumulative.get("sales")
-        prev_sales = previous.get("sales")
-        mislabelled = False
-
-        # Some filings label a 3-month context as a half-year. When
-        # the "cumulative" sales are not materially larger than the
-        # previous quarter, treat the values as the quarter itself.
-        if (
-            cum_sales is not None
-            and prev_sales
-            and cum_sales > 0
-            and cum_sales / prev_sales < 1.2
-        ):
-            mislabelled = True
-            quarter = {
-                metric: cumulative.get(metric)
-                for metric in FLOW_METRICS
-                if cumulative.get(metric) is not None
-            }
-        else:
-            quarter = {}
-
-            for metric in FLOW_METRICS:
-                cum_value = cumulative.get(metric)
-                prev_value = previous.get(metric)
-
-                if cum_value is None or prev_value is None:
-                    continue
-
+        if cumulative.get("currency", "INR") != previous.get("currency", "INR"):
+            return None
+        if cumulative.get("unit", "crore") != previous.get("unit", "crore"):
+            return None
+        quarter = {}
+        for metric in FLOW_METRICS:
+            cum_value = cumulative.get(metric)
+            prev_value = previous.get(metric)
+            if cum_value is not None and prev_value is not None:
                 quarter[metric] = round(cum_value - prev_value, 2)
 
         if quarter.get("sales") is None or quarter.get("net_profit") is None:
@@ -524,9 +511,6 @@ class FeedSyncService:
         quarter["currency"] = cumulative.get("currency", "INR")
         quarter["unit"] = "crore"
         quarter["conversion_factor"] = 10_000_000
-
-        if mislabelled:
-            quarter["mislabelled_cumulative"] = True
 
         return quarter
 
@@ -564,45 +548,21 @@ class FeedSyncService:
                 self._shift_month(to_date, -3),
             )
 
-            previous_row = self._choose(
-                index.get(previous_key), basis
-            )
+            # Never subtract a standalone quarter from consolidated H1.
+            previous_row = index.get(previous_key, {}).get(self._basis_of(row))
 
-            if previous_row is None:
-                if not data.get("cumulative_unresolved"):
-                    data = dict(data)
-                    data["cumulative_unresolved"] = True
-                    self.repository.update_financial_data(
-                        row.seq_number, data
-                    )
+            if (data.get("period_from") != previous_key[0].isoformat()
+                    or data.get("period_to") != to_date.isoformat()):
                 continue
+            previous_data = exact_column(data, "previous", *previous_key)
+            if not previous_data and previous_row is not None:
+                if self._needs_parse(previous_row):
+                    self._parse_row(previous_row, *previous_key)
+                previous_data = self._as_dict(previous_row.financial_data)
 
-            if self._needs_parse(previous_row):
-                parsed = self._parse_row(
-                    previous_row, previous_key[0], previous_key[1]
-                )
-
-                current = self.repository.get_by_seq_number(
-                    previous_row.seq_number
-                )
-                previous_data = self._as_dict(
-                    current.financial_data if current else None
-                )
-            else:
-                previous_data = self._as_dict(
-                    previous_row.financial_data
-                )
-
-            if previous_data.get("is_cumulative"):
-                if not data.get("cumulative_unresolved"):
-                    data = dict(data)
-                    data["cumulative_unresolved"] = True
-                    self.repository.update_financial_data(
-                        row.seq_number, data
-                    )
-                continue
-
-            quarter = self._subtract_quarters(data, previous_data)
+            quarter = None
+            if previous_data and not previous_data.get("is_cumulative"):
+                quarter = self._subtract_quarters(data, previous_data)
 
             if quarter is None:
                 # Keep the cumulative row, but remember that it could
@@ -615,6 +575,7 @@ class FeedSyncService:
                     )
                 continue
 
+            quarter["comparatives"] = data.get("comparatives", {})
             quarter["derived_from_cumulative"] = True
             quarter["cumulative_period_from"] = data.get("period_from")
             quarter["cumulative_period_to"] = data.get("period_to")
@@ -657,7 +618,17 @@ class FeedSyncService:
 
             row, from_date, to_date = target
 
-            if force or self._needs_parse(row):
+            if key != "latest" and not force:
+                latest = self._as_dict(targets["latest"][0].financial_data)
+                if exact_column(latest, key, from_date, to_date):
+                    continue
+
+            # Refresh legacy latest rows once if comparative columns are needed.
+            data = self._as_dict(row.financial_data)
+            refresh = (key == "latest" and "comparatives" not in data
+                       and any(not targets.get(k) for k in ("previous", "yoy"))
+                       and row.xbrl_url and not row.xbrl_url.endswith("/-"))
+            if force or refresh or self._needs_parse(row):
                 parsed = self._parse_row(row, from_date, to_date)
                 if parsed is None:
                     result["failed"] += 1
@@ -668,21 +639,7 @@ class FeedSyncService:
 
         targets = self.select_target_quarters(symbol)
 
-        for key in ("latest", "previous", "yoy"):
-            target = targets.get(key)
-
-            if target is None:
-                continue
-
-            row = target[0]
-            current = self.repository.get_by_seq_number(row.seq_number)
-            data = self._as_dict(current.financial_data if current else None)
-
-            if data.get("is_cumulative"):
-                continue
-
-            if data.get("sales") is not None and data.get("net_profit") is not None:
-                result["ready"] += 1
+        result["ready"] = sum(self.usable_targets(targets).values())
 
         return result
 
@@ -752,12 +709,7 @@ class FeedSyncService:
             xml = client.download_xbrl(xbrl_url)
             root = self.parser.parse(xml)
 
-            return self.parser.extract_financial_data(
-                root,
-                expected_from=from_date.strftime("%d-%b-%Y"),
-                expected_to=to_date.strftime("%d-%b-%Y"),
-                allow_cumulative=True,
-            )
+            return self.parser.extract_with_comparatives(root, from_date, to_date)
 
         except Exception:
             logger.warning(
@@ -897,26 +849,8 @@ class FeedSyncService:
                     "CUMULATIVE DERIVE FAILED | symbol=%s", plan["symbol"]
                 )
 
-            for key in ("latest", "previous", "yoy"):
-                target = plan["targets"].get(key)
-
-                if target is None:
-                    continue
-
-                row = target[0]
-                current = self.repository.get_by_seq_number(row.seq_number)
-                data = self._as_dict(
-                    current.financial_data if current else None
-                )
-
-                if data.get("is_cumulative"):
-                    continue
-
-                if (
-                    data.get("sales") is not None
-                    and data.get("net_profit") is not None
-                ):
-                    ready += 1
+            targets = self.select_target_quarters(plan["symbol"])
+            ready = sum(self.usable_targets(targets).values())
 
             plan["ready"] = ready
             summary["parsed"] += plan["parsed"]
@@ -945,13 +879,23 @@ class FeedSyncService:
 
         data = self._as_dict(item[0].financial_data)
 
-        if data.get("is_cumulative"):
+        if data.get("is_cumulative") or data.get("mislabelled_cumulative"):
             return False
 
         return (
             data.get("sales") is not None
             and data.get("net_profit") is not None
         )
+
+    def usable_targets(self, targets):
+        """Automated reports require one basis for all three periods."""
+        return {
+            key: key in targets.get("embedded", {}) or (
+                self._usable_quarter(targets.get(key))
+                and self._basis_of(targets[key][0]) == targets["basis"]
+            )
+            for key in ("latest", "previous", "yoy")
+        }
 
     def coverage(self):
         """Return a coverage report for the whole database."""
@@ -972,13 +916,10 @@ class FeedSyncService:
             targets = self.select_target_quarters(symbol)
 
             present = {
-                key: bool(targets.get(key))
+                key: bool(targets.get(key)) or key in targets.get("embedded", {})
                 for key in ("latest", "previous", "yoy")
             }
-            usable = {
-                key: self._usable_quarter(targets.get(key))
-                for key in ("latest", "previous", "yoy")
-            }
+            usable = self.usable_targets(targets)
 
             if present["latest"]:
                 report["latest"] += 1
