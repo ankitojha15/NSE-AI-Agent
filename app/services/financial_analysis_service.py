@@ -10,6 +10,7 @@ from app.utils.logger import logger
 from app.utils.quarter_utils import exact_column, filing_order, quarter_label, reporting_basis
 
 from app.services.feed_sync_service import FeedSyncService
+from app.services.report_quality import extreme_sales
 
 # --- Unit normalization (crore) ---
 # XBRL parser normalizes monetary values to crore (÷10M) for
@@ -391,6 +392,22 @@ class FinancialAnalysisService:
                 return item
         return None
 
+    def recover_latest(self, symbol, expected_end, nse):
+        """Look for a newer filing only for this symbol and exact quarter."""
+        end = datetime.combine(expected_end, datetime.min.time())
+        start = end.replace(month=end.month - 2, day=1)
+        try:
+            response = nse.get_financial_results(symbol=symbol, period="Quarterly")
+        except Exception:
+            logger.warning("Latest filing lookup failed for %s", symbol, exc_info=True)
+            return
+        matches = self._collect_exact_yoy_matches(
+            self._extract_candidates(response), start, end, symbol
+        )
+        chosen = self._choose_best_yoy_candidate(matches, "Consolidated")
+        if chosen:
+            self.repository.create(chosen[0])
+
     def backfill_missing_quarters(self, symbol, targets, nse):
         """Use one NSE history request for both missing comparison periods."""
         if not targets["latest"]:
@@ -667,7 +684,15 @@ class FinancialAnalysisService:
             # Prefer the original matching filing, then the comparative
             # column in the latest XBRL. Preserve the actual source ID.
             column = exact_column(self._as_dict(latest_row.financial_data), name, *dates)
-            if column and (not feed._usable_quarter(target)
+            # Prefer an exact comparative disclosure over an anomalous
+            # historical snapshot. Do not rescale by guessing a unit.
+            historical = self._as_dict(target[0].financial_data) if target else {}
+            prefer_column = (
+                column and extreme_sales(latest_data.get("sales"), historical.get("sales"))
+                and column["sales"] > 0
+                and not extreme_sales(latest_data.get("sales"), column["sales"])
+            )
+            if column and (prefer_column or not feed._usable_quarter(target)
                            or self._basis_of(target[0]) != basis):
                 return {"result": latest_row, "basis": basis, "column": column,
                         "from_date": dates[0], "to_date": dates[1]}
