@@ -245,6 +245,10 @@ class TelegramService:
         cap_suffix = f" — Market Cap: {market_cap}" if market_cap else ""
         lines = []
         lines.append(f"📊 NSE AI Analysis | {display_name}{cap_suffix}")
+        if analysis.get("basis"):
+            lines.append(f"Reporting basis: {analysis['basis']}")
+        if analysis.get("embedded_periods"):
+            lines.append("Includes comparison figures from the latest filing.")
         lines.append("")
 
         if latest_p and latest_p.get("from") and latest_p.get("to"):
