@@ -34,11 +34,12 @@ def run_automated_pipeline():
         logger.info(
             "AUTOMATED PIPELINE COMPLETED | "
             "success: %s | "
-            "companies: success=%s insufficient=%s failed=%s | "
+            "companies: success=%s insufficient=%s review=%s failed=%s | "
             "duration: %ss",
             summary["success"],
             summary["companies_success"],
             summary["companies_insufficient"],
+            summary["companies_review"],
             summary["companies_failed"],
             summary["duration_seconds"],
         )
@@ -49,6 +50,7 @@ def run_automated_pipeline():
             f"companies: "
             f"success={summary['companies_success']} "
             f"insufficient={summary['companies_insufficient']} "
+            f"review={summary['companies_review']} "
             f"failed={summary['companies_failed']} | "
             f"duration={summary['duration_seconds']}s"
         )
