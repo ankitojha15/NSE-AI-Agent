@@ -19,6 +19,7 @@ pydantic-settings==2.14.2
 pydantic_core==2.46.4
 PyMySQL==1.2.0
 python-dotenv==1.2.2
+playwright==1.48.0
 qdrant-client==1.19.0
 requests==2.34.2
 SQLAlchemy==2.0.51
