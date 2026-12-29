@@ -1,4 +1,5 @@
 import csv
+from urllib.parse import quote
 from io import StringIO
 
 from sqlalchemy.orm import Session
@@ -45,7 +46,7 @@ class NseService:
 
         # NSE quote-equity endpoint; priceInfo may contain market cap
         # fields. We try common keys and fall back to "N/A" gracefully.
-        url = f"{self.BASE_URL}/api/quote-equity?symbol={symbol}"
+        url = f"{self.BASE_URL}/api/quote-equity?symbol={quote(symbol, safe='')}"
 
         try:
             response = self.client.get(url)
@@ -269,7 +270,7 @@ class NseService:
         )
 
         if symbol:
-            url += f"&symbol={symbol}"
+            url += f"&symbol={quote(symbol, safe='')}"
 
         if from_date:
             url += f"&from_date={from_date}"
