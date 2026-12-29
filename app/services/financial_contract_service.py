@@ -115,6 +115,16 @@ class FinancialAnalysisContractService:
 
         analysis = self.analysis_service.compare_latest_results(symbol)
 
+        return self.from_analysis(symbol, analysis)
+
+    def from_analysis(self, symbol, analysis):
+        """Build the AI input from the exact figures used in the report."""
+        if not analysis.get("qoq") and not analysis.get("yoy"):
+            return FinancialAnalysisContract(
+                symbol=symbol,
+                message=analysis.get("message") or "Not enough comparable quarterly data",
+                completeness=Completeness(missing_metrics=list(REQUIRED_METRICS)),
+            )
         latest_snapshot = self._snapshot(analysis.get("latest"))
 
         previous_snapshot = (
