@@ -183,7 +183,9 @@ class TelegramService:
         )
 
         data = response.json()
-        return data.get("result", {}).get("message_id")
+        if data.get("ok") is not True or not data.get("result", {}).get("message_id"):
+            raise RuntimeError("Telegram did not confirm message delivery")
+        return data["result"]["message_id"]
 
     # ----------------------------------------------------------
     # Duplicate prevention — filing identity, not content hash
@@ -315,6 +317,9 @@ class TelegramService:
             lines.append("💰 Financials")
         lines.extend(self._financial_lines(latest))
         lines.append("")
+
+        if not structured_analysis:
+            return "\n".join(lines).rstrip()
 
         positive = structured_analysis.get("positive_factors") or []
         negative = structured_analysis.get("negative_factors") or []
@@ -460,6 +465,8 @@ class TelegramService:
                 exc_info=True,
             )
 
+            return {"status": "history_unavailable", "symbol": symbol}
+
         # Deterministic message: facts from contract, commentary from LLM
         # (sanitized against contradictions).
         message = self._build_message(
@@ -481,7 +488,6 @@ class TelegramService:
                 "error: %s",
                 symbol,
                 type(exc).__name__,
-                exc_info=True,
             )
             return {"status": "failed", "symbol": symbol}
 
@@ -493,6 +499,8 @@ class TelegramService:
                 symbol,
                 exc_info=True,
             )
+
+            return {"status": "sent_history_failed", "symbol": symbol}
 
         logger.info(
             "TELEGRAM NOTIFY | symbol: %s | status: sent | "
