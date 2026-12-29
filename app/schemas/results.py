@@ -43,6 +43,7 @@ class ComparisonResponse(BaseModel):
     symbol: str
     basis: str | None = None
     basis_mixed: bool = False
+    embedded_periods: list[str] = Field(default_factory=list)
     latest_seq: str | None = None
     latest_date: str | None = None
     previous_seq: str | None = None
