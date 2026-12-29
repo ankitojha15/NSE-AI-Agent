@@ -102,7 +102,7 @@ class AnalysisWorkflow:
         return {"data_available": True}
 
     def _build_contract(self, state: AnalysisState):
-        contract = self.contract_service.build(state["symbol"])
+        contract = state.get("contract") or self.contract_service.build(state["symbol"])
 
         if contract is None or not contract.completeness.has_latest:
             return {
@@ -392,7 +392,7 @@ class AnalysisWorkflow:
 
         return builder.compile()
 
-    def run(self, symbol: str):
+    def run(self, symbol: str, contract: FinancialAnalysisContract | None = None):
         """
         Run the full workflow for a company and return the final state.
 
@@ -403,7 +403,7 @@ class AnalysisWorkflow:
             {
                 "symbol": symbol,
                 "data_available": False,
-                "contract": None,
+                "contract": contract,
                 "filing_data": {},
                 "structured_analysis": None,
                 "llm_analysis_valid": False,
