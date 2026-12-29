@@ -11,5 +11,5 @@ class XBRLService:
         self.client = HTTPClient()
 
     def download_xbrl(self, xbrl_url: str) -> str:
-        response = self.client.get(xbrl_url)
+        response = self.client.get(xbrl_url, attempts=2, timeout=(5, 12))
         return response.text
