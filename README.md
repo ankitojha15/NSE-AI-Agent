@@ -75,6 +75,16 @@ For a smoke test, add `--limit 5` before the redirection. The limit applies to c
 
 Check `companies_success`, `companies_insufficient` and `companies_failed`. Each company has a status. Its `comparison` contains dates, filing IDs, latest metrics, QoQ, YoY and reasons for unavailable comparisons. A partial comparison stays visible. For a September 2026 filing, the expected comparison periods end in June 2026 and September 2025.
 
+## Report quality checks
+
+The scheduler uses the most recent completed quarter end in the NSE feed as its target. It checks NSE for newer results when a stored company filing is older. It also checks sales ratios above 100× in either direction against exact comparison columns in the latest filing. It never guesses a scaling factor. Unresolved ratios, different reporting periods and conflicting ISINs get `needs_review` and bypass AI, vector storage and Telegram. A symbol change with the same ISIN preserves the company ID when the old symbol is absent from the master.
+
+Recheck a saved report offline with the latest quarter in that report as the reference. This preserves the original values and cannot download corrections or reconcile the company master.
+
+```bash
+python -m app.scripts.compare_results --audit quarterly-results.json > quarterly-results-reviewed.json
+```
+
 ## Sync commands
 
 Full metadata sync. Run once. It reads about 31 pages of 1,000 filings, oldest page first.
@@ -146,5 +156,5 @@ Run the focused suite with SQLite and mocked external services. Some other top-l
 
 ```bash
 python -m pip install pytest httpx
-DATABASE_URL=sqlite:// python -m pytest -q test_quarter_reporting.py test_pipeline.py test_feed_sync.py test_correction_phase.py
+DATABASE_URL=sqlite:// python -m pytest -q test_report_quality.py test_quarter_reporting.py test_pipeline.py test_feed_sync.py test_correction_phase.py
 ```
