@@ -180,12 +180,20 @@ class NseService:
 
         summary = {
             "fetched": len(records),
+            "conflicts": [],
             "new": 0,
             "updated": 0,
             "unchanged": 0,
             "skipped": 0,
             "failed": 0,
         }
+
+        active_symbols = {r["symbol"] for r in records if r.get("symbol")}
+        by_isin = {}
+        for record in records:
+            isin = record.get("isin")
+            if isin and record.get("symbol") and record.get("series") == "EQ":
+                by_isin.setdefault(isin, set()).add(record["symbol"])
 
         for record in records:
 
@@ -201,9 +209,16 @@ class NseService:
 
             try:
 
-                _, state = repository.upsert(record)
-
-                if state == "created":
+                if len(by_isin.get(record.get("isin"), ())) > 1:
+                    summary["conflicts"].append(record["symbol"])
+                    summary["skipped"] += 1
+                    continue
+                _, state = repository.upsert(record, active_symbols=active_symbols)
+                if state == "conflict":
+                    summary["conflicts"].append(record["symbol"])
+                    summary["skipped"] += 1
+                    logger.warning("Ambiguous ISIN for %s, no changes made", record["symbol"])
+                elif state == "created":
                     summary["new"] += 1
 
                 elif state == "updated":
@@ -213,7 +228,7 @@ class NseService:
                     summary["unchanged"] += 1
 
             except Exception:
-
+                db.rollback()
                 logger.exception(
                     "COMPANY UPSERT FAILED | symbol: %s",
                     record.get("symbol")
