@@ -1,4 +1,5 @@
 import math
+from datetime import timedelta
 import xml.etree.ElementTree as ET
 
 from app.utils.logger import logger
@@ -160,6 +161,10 @@ class XBRLParser:
             if not ctx_id:
                 continue
 
+            # Segment totals can share dates and tags with company totals.
+            if any(node.tag.split("}")[-1] in {"explicitMember", "typedMember"}
+                   for node in element.iter()):
+                continue
             start = None
             end = None
 
@@ -250,6 +255,29 @@ class XBRLParser:
                 best_days = days
 
         return best
+
+    def extract_with_comparatives(self, root, start, end):
+        """Keep exact comparative columns under their source filing."""
+        data = self.extract_financial_data(
+            root, start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d"),
+            allow_cumulative=True,
+        )
+        previous_end = start - timedelta(days=1)
+        previous_start = previous_end.replace(month=previous_end.month - 2, day=1)
+        periods = {
+            "previous": (previous_start, previous_end),
+            "yoy": (start.replace(year=start.year - 1), end.replace(year=end.year - 1)),
+        }
+        contexts = set(self._extract_contexts(root).values())
+        data["comparatives"] = {}
+        for key, (first, last) in periods.items():
+            dates = (first.strftime("%Y-%m-%d"), last.strftime("%Y-%m-%d"))
+            if dates not in contexts:
+                continue
+            column = self.extract_financial_data(root, *dates)
+            if column.get("sales") is not None and column.get("net_profit") is not None:
+                data["comparatives"][key] = column
+        return data
 
     def extract_financial_data(
         self,
@@ -353,6 +381,9 @@ class XBRLParser:
             except Exception:
                 pass
 
+        if (expected_from or expected_to) and not (expected_start and expected_end):
+            raise ValueError("Both exact XBRL dates are required")
+
         def collect(start, end):
             """Extract metrics for one exact context period."""
             collected = {}
@@ -396,11 +427,23 @@ class XBRLParser:
 
                 value = self._to_number(element.text)
 
+                if value is None or not math.isfinite(value):
+                    continue
                 measure = units.get(element.get("unitRef"))
+                if metric_key in {"basic_eps", "diluted_eps"}:
+                    measure = None
 
                 collected[metric_key] = self._normalize_monetary(value, measure)
                 best_rank[metric_key] = rank
 
+            # Resolve bank revenue before deciding whether to fall back to H1.
+            if "sales" not in collected:
+                if "total_income" in collected:
+                    collected["sales"] = collected["total_income"]
+                elif "interest_earned" in collected:
+                    collected["sales"] = round(
+                        collected["interest_earned"] + collected.get("other_income", 0), 2
+                    )
             return collected
 
         data = collect(expected_start, expected_end)
@@ -424,7 +467,7 @@ class XBRLParser:
 
                     if (
                         cum_data.get("sales") is not None
-                        or cum_data.get("net_profit") is not None
+                        and cum_data.get("net_profit") is not None
                     ):
                         data = cum_data
                         chosen_start = cum_start
@@ -432,19 +475,6 @@ class XBRLParser:
                         is_cumulative = True
 
         # ---------------------------------------------------------
-        # Sales fallback for banks and insurers
-        # ---------------------------------------------------------
-
-        if data.get("sales") is None:
-            if data.get("total_income") is not None:
-                data["sales"] = data["total_income"]
-            elif data.get("interest_earned") is not None:
-                data["sales"] = round(
-                    data["interest_earned"]
-                    + (data.get("other_income") or 0),
-                    2,
-                )
-
         if data.get("sales") is not None:
             data["revenue"] = data["sales"]
 
