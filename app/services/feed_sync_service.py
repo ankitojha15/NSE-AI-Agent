@@ -595,6 +595,30 @@ class FeedSyncService:
 
         return derived
 
+    def refresh_comparatives(self, target):
+        """Recover exact columns from a legacy XBRL without replacing its totals."""
+        row, start, end = target
+        data = self._as_dict(row.financial_data)
+        url = row.xbrl_url
+        if ("comparatives" in data or not url or url in self.failed_downloads
+                or "example.com" in url or url.endswith("/-")):
+            return False
+        try:
+            root = self.parser.parse(self.xbrl.download_xbrl(url))
+            fresh = self.parser.extract_with_comparatives(root, start, end)
+        except Exception:
+            self.failed_downloads.add(url)
+            logger.warning("Comparative refresh failed for %s", row.symbol, exc_info=True)
+            return False
+        if fresh.get("is_cumulative") or any(
+            fresh.get(k) != data.get(k) for k in ("sales", "net_profit", "currency", "unit")
+        ):
+            return False
+        self.repository.update_financial_data(
+            row.seq_number, dict(data, comparatives=fresh["comparatives"])
+        )
+        return bool(fresh["comparatives"])
+
     def ensure_company(self, symbol: str, force: bool = False):
         """Prepare the three comparison quarters for one company."""
         targets = self.select_target_quarters(symbol)
