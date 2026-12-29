@@ -28,12 +28,12 @@ class CompanyRepository:
         """
         return self.get_by_symbol(symbol) is not None
 
-    def upsert(self, company_data: dict):
+    def upsert(self, company_data: dict, *, active_symbols=None):
         """
         Insert a new company or update an existing one.
 
-        Companies are matched by their unique NSE symbol so the
-        same company is never stored twice.
+        Match the current symbol or an unambiguous NSE symbol change.
+        Do not merge two existing companies or rename a live symbol.
 
         Returns
         -------
@@ -45,6 +45,17 @@ class CompanyRepository:
         symbol = company_data.get("symbol")
 
         existing = self.get_by_symbol(symbol)
+        isin = (company_data.get("isin") or "").strip().upper() or None
+        owner = None
+        if isin and (not existing or existing.isin != isin):
+            owner = self.db.query(Company).filter(Company.isin == isin).first()
+        changed = False
+        if owner is not None and owner != existing:
+            if existing or active_symbols is None or owner.symbol in active_symbols:
+                return owner, "conflict"
+            existing = owner
+            existing.symbol = symbol
+            changed = True
 
         if existing is None:
 
@@ -53,7 +64,7 @@ class CompanyRepository:
                 company_name=company_data.get("company_name"),
                 sector=company_data.get("sector"),
                 industry=company_data.get("industry"),
-                isin=company_data.get("isin"),
+                isin=isin,
                 listing_status=company_data.get("listing_status", True)
             )
 
@@ -77,8 +88,6 @@ class CompanyRepository:
 
             return company, "created"
 
-        changed = False
-
         if (
             company_data.get("company_name")
             and existing.company_name != company_data["company_name"]
@@ -86,11 +95,8 @@ class CompanyRepository:
             existing.company_name = company_data["company_name"]
             changed = True
 
-        if (
-            company_data.get("isin")
-            and existing.isin != company_data["isin"]
-        ):
-            existing.isin = company_data["isin"]
+        if isin and existing.isin != isin:
+            existing.isin = isin
             changed = True
 
         listing_status = company_data.get("listing_status")
@@ -103,7 +109,11 @@ class CompanyRepository:
             changed = True
 
         if changed:
-            self.db.commit()
+            try:
+                self.db.commit()
+            except IntegrityError:
+                self.db.rollback()
+                raise
             self.db.refresh(existing)
             return existing, "updated"
 
