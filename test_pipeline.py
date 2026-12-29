@@ -47,6 +47,9 @@ class FakeNseService(NseService):
         self.get_all_calls = 0
         self.page_calls = 0
 
+    def get_financial_results(self, **kwargs):
+        return []
+
     def get_equity_master(self):
         return self._companies
 
@@ -244,6 +247,8 @@ def test_idempotent_execution():
 
     assert first["success"] is True
     assert second["success"] is True
+    assert second["companies"][0]["analysis_reused"] is True
+    assert ai.calls == ["ABC"]
 
     assert second["stages"]["store_filings"]["created"] == 0
     assert second["stages"]["store_filings"]["existing"] == 5
@@ -437,7 +442,7 @@ def test_legacy_rows_count_toward_quarters():
         "creation_Date": "10-Aug-2026 12:00:00",
         "qe_Date": "30-JUN-2026",
         "audited": "Audited",
-        "consolidated": "Consolidated",
+        "consolidated": "Standalone",
         "xbrl": None,
         "financial_data": {
             "sales": 450, "ebitda": 130, "net_profit": 70,
@@ -516,8 +521,37 @@ def test_telegram_after_success_and_non_fatal():
     print("  OK -> Telegram failure never marks the company failed")
 
 
+def test_missing_comparison_quarters_recovered_before_eligibility():
+    db = make_db()
+    latest, previous, older, _, yoy = full_quarters()
+    nse = FakeNseService([equity_record("ABC")], [latest, older])
+    calls = []
+
+    def history(**kwargs):
+        calls.append(kwargs)
+        if len(calls) == 1:
+            return []
+        return {"data": [dict(previous, symbol="XYZ", seq_Id="777"),
+                         older, previous, yoy]}
+
+    nse.get_financial_results = history
+    ai = FakeAIService()
+    pipeline = make_pipeline(db, nse, ai, FakeQdrantClient())
+    assert pipeline.run()["companies_insufficient"] == 1
+    assert pipeline.run()["companies_success"] == 1
+    comparison = pipeline.analysis_service.compare_latest_results("ABC")
+    assert comparison["qoq"]["sales"]["growth_percent"] == 33.33
+    assert comparison["yoy"]["sales"]["growth_percent"] == 14.29
+    assert comparison["previous_seq"] == "102"
+    assert comparison["yoy_seq"] == "105"
+    assert pipeline.run()["companies_success"] == 1
+    assert len(calls) == 2
+    assert db.query(FinancialResult).count() == 4
+
+
 def main():
     test_complete_flow()
+    test_missing_comparison_quarters_recovered_before_eligibility()
     test_idempotent_execution()
     test_individual_stage_failure()
     test_insufficient_quarterly_data()
@@ -530,3 +564,100 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def test_one_filing_supplies_both_exact_comparisons_and_api(monkeypatch):
+    from fastapi.testclient import TestClient
+    from app.main import app
+    from app.database.database import get_db
+    from sqlalchemy.pool import StaticPool
+
+    engine = create_engine("sqlite://", poolclass=StaticPool,
+                           connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    latest = filing("ABC", "31-Mar-2026", 801)
+    latest["xbrl"] = "https://nsearchives.nseindia.com/test.xml"
+    nse = FakeNseService([equity_record("ABC")], [latest])
+    ai, telegram, vector = FakeAIService(), FakeTelegramService(), FakeQdrantClient()
+    pipeline = make_pipeline(db, nse, ai, vector, telegram)
+
+    def column(name, start, end, sales, profit, extra=""):
+        return f"""
+          <context id="{name}">{extra}
+            <period><startDate>{start}</startDate><endDate>{end}</endDate></period>
+          </context>
+          <RevenueFromOperations contextRef="{name}" unitRef="INR">{sales * 10000000}</RevenueFromOperations>
+          <ProfitLossForPeriod contextRef="{name}" unitRef="INR">{profit * 10000000}</ProfitLossForPeriod>
+        """
+
+    xml = '<root><unit id="INR"><measure>iso4217:INR</measure></unit>'
+    xml += column("quarter", "2026-01-01", "2026-03-31", 120, 12)
+    xml += column("previous", "2025-10-01", "2025-12-31", 100, 10)
+    xml += column("yoy", "2025-01-01", "2025-03-31", 80, 8)
+    xml += column("year", "2025-04-01", "2026-03-31", 400, 45)
+    xml += column("segment", "2026-01-01", "2026-03-31", 10, 1,
+                  "<scenario><explicitMember>Retail</explicitMember></scenario>")
+    xml += '<ProfitLossForPeriod contextRef="quarter" unitRef="INR"/>'
+    xml += '<BasicEarningsLossPerShare contextRef="quarter" unitRef="INR">8.5</BasicEarningsLossPerShare></root>'
+    monkeypatch.setattr(pipeline.feed_sync.xbrl, "download_xbrl", lambda url: xml)
+    lookups = []
+    monkeypatch.setattr(nse, "get_financial_results", lambda **kw: lookups.append(kw))
+    assert pipeline.run()["companies_success"] == 1
+    assert lookups == []
+    assert telegram.calls == ["ABC"]
+    assert db.query(FinancialResult).count() == 1
+    assert ai.last_contract.completeness.has_yoy
+    assert pipeline.feed_sync.coverage()["usable_all"] == 1
+
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    result = TestClient(app).get("/companies/ABC/comparison")
+    assert result.status_code == 200, result.text
+    data = result.json()
+    assert data["latest"]["basic_eps"] == 8.5
+    assert data["qoq"]["sales"]["growth_percent"] == 20
+    assert data["yoy"]["net_profit"]["growth_percent"] == 50
+    assert data["embedded_periods"] == ["previous", "yoy"]
+    assert data["periods"]["previous"]["to_date"] == "31-Dec-2025"
+    assert data["periods"]["yoy"]["to_date"] == "31-Mar-2025"
+    db.close()
+
+
+def test_mixed_basis_does_not_generate_report():
+    db = make_db()
+    filings = full_quarters()
+    filings[0]["consolidated"] = "Consolidated"
+    ai, telegram = FakeAIService(), FakeTelegramService()
+    nse = FakeNseService([equity_record("ABC")], filings)
+    pipeline = make_pipeline(db, nse, ai, FakeQdrantClient(), telegram)
+    assert pipeline.run()["companies_insufficient"] == 1
+    assert ai.calls == telegram.calls == []
+
+
+def test_comparison_only_keeps_qoq_when_yoy_missing():
+    db = make_db()
+    nse = FakeNseService([equity_record("ABC")], full_quarters()[:2])
+    ai, vector, telegram = FakeAIService(), FakeQdrantClient(), FakeTelegramService()
+    pipeline = make_pipeline(db, nse, ai, vector, telegram)
+    row = pipeline.run(comparisons_only=True)["companies"][0]
+    assert row["status"] == "insufficient_quarters"
+    assert row["comparison"]["qoq"]["sales"]["growth_percent"] == 33.33
+    assert row["comparison"]["yoy"] == {}
+    assert "31-Mar-2025" in row["comparison"]["yoy_search_reason"]
+    nse._filings = full_quarters()
+    row = pipeline.run(comparisons_only=True)["companies"][0]
+    assert row["status"] == "ok"
+    assert row["comparison"]["yoy"]["sales"]["growth_percent"] == 14.29
+    assert ai.calls == telegram.calls == vector.upserts == []
+    assert db.query(AnalysisResult).count() == 0
+
+
+def test_failed_feed_cannot_publish_old_results():
+    db = make_db()
+    for item in full_quarters():
+        FinancialResultRepository(db).create(item)
+    nse = FakeNseService([equity_record("ABC")], [])
+    ai, telegram = FakeAIService(), FakeTelegramService()
+    pipeline = make_pipeline(db, nse, ai, FakeQdrantClient(), telegram)
+    assert not pipeline.run()["success"]
+    assert ai.calls == telegram.calls == []
