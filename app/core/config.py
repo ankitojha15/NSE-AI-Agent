@@ -11,7 +11,7 @@ class Settings(BaseSettings):
     )
 
     DATABASE_URL: str
-    GROQ_API_KEY: str
+    GROQ_API_KEY: str = ""  # Comparison-only runs do not need an LLM.
     GROQ_MODEL: str = "openai/gpt-oss-120b"
     CEREBRAS_API_KEY: str | None = None
     CEREBRAS_MODEL: str = "gpt-oss-120b"
