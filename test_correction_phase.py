@@ -3,6 +3,7 @@ Correction phase tests — covers all 10 goals (A-K).
 No real Telegram, LLM, NSE, or Qdrant calls (all mocked).
 """
 import hashlib
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -127,7 +128,8 @@ def test_quarter_labels():
 # ==================================================================
 # D. QoQ exact period matching
 # ==================================================================
-def test_qoq_exact_period_matching():
+@patch("app.services.nse_service.NseService.get_financial_results", return_value=[])
+def test_qoq_exact_period_matching(_history):
     print("== D. QoQ EXACT PERIOD MATCHING ==")
     db = make_db()
     # Q1 and Q4 consecutive -> valid QoQ
