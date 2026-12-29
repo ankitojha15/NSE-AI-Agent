@@ -7,7 +7,7 @@ Orchestrates the complete earnings flow end-to-end:
     2.  Discover integrated financial filings
     3.  Store new filings (duplicate-safe)
     4.  Extract and normalize XBRL financial data
-    5.  Check four-quarter eligibility and backfill
+    5.  Recover missing comparison quarters and check eligibility
     6.  Calculate QoQ/YoY metrics and insights
     7.  Build the FinancialAnalysisContract
     8.  Run the LangGraph AI analysis workflow
@@ -20,6 +20,7 @@ business logic is duplicated here. The pipeline is idempotent
 per filing, so one failure never stops the whole run.
 """
 
+import json
 import time
 from datetime import datetime, timezone
 
@@ -86,12 +87,13 @@ class PipelineService:
         self.telegram_service = telegram_service or TelegramService(db=db)
 
         self._filings = []
+        self._failed_symbols = set()
 
     # ----------------------------------------------------------
     # Entry point
     # ----------------------------------------------------------
 
-    def run(self, max_pages: int = 50, max_companies: int | None = None):
+    def run(self, max_pages: int = 50, max_companies: int | None = None, *, comparisons_only=False):
         """
         Run the full pipeline once.
 
@@ -146,13 +148,16 @@ class PipelineService:
         )
 
         # Stages 5-10 - per company
-        symbols = self._candidate_symbols()
+        # A failed discovery must not publish stale reports as fresh results.
+        symbols = [] if filings_err or store_err else self._candidate_symbols()
 
         if max_companies is not None:
             symbols = symbols[:max_companies]
 
-        for symbol in symbols:
-            company = self._process_company(symbol, max_pages)
+        self.feed_sync.failed_downloads.clear()
+        for position, symbol in enumerate(symbols, start=1):
+            print(f"[{position}/{len(symbols)}] {symbol}", flush=True)
+            company = self._process_company(symbol, comparisons_only=comparisons_only)
             summary["companies"].append(company)
 
             if company["status"] == "ok":
@@ -234,8 +239,10 @@ class PipelineService:
         self._filings = []
 
         records = self.nse_service.get_all_integrated_filings(
-            max_pages=max_pages
+            size=FeedSyncService.PAGE_SIZE, max_pages=max_pages
         )
+        if not records:
+            raise RuntimeError("NSE returned no integrated filings")
         self._filings = records
 
         self._stage_log("discover_filings", fetched=len(records))
@@ -249,6 +256,12 @@ class PipelineService:
     def _store_filings(self):
         counts = {"created": 0, "existing": 0, "skipped": 0, "failed": 0}
 
+        self._failed_symbols.clear()
+        sequences = [str(r.get("seq_Id") or r.get("seqNumber")) for r in self._filings]
+        known = set()
+        for offset in range(0, len(sequences), 500):
+            known.update(self.financial_repo.existing_seq_numbers(sequences[offset:offset + 500]))
+
         for record in self._filings:
             seq_id = record.get("seq_Id") or record.get("seqNumber")
             symbol = record.get("symbol")
@@ -258,13 +271,16 @@ class PipelineService:
                 continue
 
             try:
-                if self.financial_repo.get_by_seq_number(seq_id):
+                if str(seq_id) in known:
                     counts["existing"] += 1
                 else:
                     self.financial_repo.create(record)
+                    known.add(str(seq_id))
                     counts["created"] += 1
 
             except Exception:
+                self._failed_symbols.add(symbol)
+                self.db.rollback()
                 logger.exception(
                     "PIPELINE STAGE | store_filings | "
                     "filing failed | symbol: %s | seq: %s",
@@ -365,19 +381,18 @@ class PipelineService:
 
         return company_name, market_cap
 
-    def _process_company(self, symbol: str, max_pages: int):
-        company_name, market_cap = self._resolve_company_display(symbol)
-        display = f"{symbol} ({company_name})" if company_name else symbol
-        cap_display = f" - Market Cap: {market_cap}" if market_cap else ""
-        print(f"PROCESSING COMPANY: {display}{cap_display}")
-
+    def _process_company(self, symbol: str, *, comparisons_only=False):
         result = {
             "symbol": symbol,
-            "company_name": company_name,
-            "market_cap": market_cap,
+            "company_name": None,
+            "market_cap": None,
             "status": "failed",
             "error": None,
         }
+
+        if symbol in self._failed_symbols:
+            result["error"] = "Filing storage failed. Skipped to avoid a stale report."
+            return result
 
         # Stage 5 - prepare the exact comparison quarters
         # The full feed sync stores the metadata. Here we parse the
@@ -385,17 +400,24 @@ class PipelineService:
         # same quarter last year).
         try:
             prepared = self.feed_sync.ensure_company(symbol)
+            targets = self.feed_sync.select_target_quarters(symbol)
+            if prepared["ready"] < 3 and self.analysis_service.backfill_missing_quarters(
+                symbol, targets, self.nse_service
+            ):
+                prepared = self.feed_sync.ensure_company(symbol)
+                targets = self.feed_sync.select_target_quarters(symbol)
         except Exception:
             logger.exception(
                 "PIPELINE COMPANY | %s | stage: prepare_quarters | status: failed",
                 symbol,
             )
+            self.db.rollback()
             result["error"] = "quarter preparation failed"
             return result
 
-        targets = self.feed_sync.select_target_quarters(symbol)
         quarter_count = sum(
-            1 for key in ("latest", "previous", "yoy") if targets.get(key)
+            1 for key in ("latest", "previous", "yoy")
+            if targets.get(key) or key in targets.get("embedded", {})
         )
         ready_count = prepared.get("ready", 0)
 
@@ -404,7 +426,7 @@ class PipelineService:
         result["backfilled"] = prepared.get("parsed", 0)
         result["basis"] = targets.get("basis")
 
-        if ready_count < 3:
+        if ready_count < 3 and not comparisons_only:
             self._stage_log(
                 "quarter_eligibility",
                 symbol=symbol,
@@ -415,15 +437,37 @@ class PipelineService:
             result["status"] = "insufficient_quarters"
             result["error"] = (
                 "latest, previous quarter and same quarter last year "
-                "must each have usable sales and net profit"
+                "must each have sales and net profit on the same reporting basis"
             )
             return result
 
         # Stages 6-9 - metrics, contract, AI workflow, persistence
         try:
             analysis = self._metrics_and_insights(symbol)
-            contract = self._build_contract(symbol)
-            state = self._run_ai_workflow(symbol)
+            if comparisons_only:
+                result["comparison"] = {
+                    key: analysis.get(key) for key in (
+                        "latest_seq", "previous_seq", "yoy_seq", "embedded_periods",
+                        "periods", "latest", "qoq", "yoy", "qoq_search_reason",
+                        "yoy_search_reason", "basis_mixed",
+                    )
+                }
+            if ready_count < 3 or any(not {"sales", "net_profit"}.issubset(analysis[key]) for key in ("qoq", "yoy")):
+                result["status"] = "insufficient_quarters"
+                result["error"] = (analysis.get("qoq_search_reason")
+                                   or analysis.get("yoy_search_reason")
+                                   or "Incomplete quarterly comparisons")
+                return result
+            if comparisons_only:
+                result["status"] = "ok"
+                return result
+            contract = self._build_contract(symbol, analysis)
+            state = self._run_ai_workflow(symbol, contract)
+            result["analysis_reused"] = state.get("reused", False)
+            if state.get("reused"):
+                result["company_name"] = (analysis.get("latest_raw_data") or {}).get("cmName")
+            else:
+                result["company_name"], result["market_cap"] = self._resolve_company_display(symbol)
             persisted_id = self._persist_analysis(symbol, state)
 
         except Exception:
@@ -432,6 +476,7 @@ class PipelineService:
                 "stage: metrics/contract/workflow/persist",
                 symbol,
             )
+            self.db.rollback()
             result["error"] = "analysis stages failed"
             return result
         result["qoq_metrics"] = len(analysis.get("qoq") or {})
@@ -452,6 +497,7 @@ class PipelineService:
             vector = self._store_in_qdrant(
                 symbol,
                 state,
+                seq_number=analysis["latest_seq"],
                 company_name=result.get("company_name"),
                 market_cap=result.get("market_cap"),
             )
@@ -490,7 +536,7 @@ class PipelineService:
         return result
 
     def _metrics_and_insights(self, symbol: str):
-        analysis = self.analysis_service.compare_latest_results(symbol)
+        analysis = self.analysis_service.compare_latest_results(symbol, lookup_missing=False)
         insights = self.insight_service.analyze(analysis)
 
         self._stage_log(
@@ -503,8 +549,11 @@ class PipelineService:
 
         return analysis
 
-    def _build_contract(self, symbol: str):
-        contract = self.contract_service.build(symbol)
+    def _build_contract(self, symbol: str, analysis):
+        if isinstance(self.contract_service, FinancialAnalysisContractService):
+            contract = self.contract_service.from_analysis(symbol, analysis)
+        else:
+            contract = self.contract_service.build(symbol)
 
         self._stage_log(
             "build_contract",
@@ -516,8 +565,23 @@ class PipelineService:
 
         return contract
 
-    def _run_ai_workflow(self, symbol: str):
-        state = self.workflow.run(symbol)
+    def _run_ai_workflow(self, symbol: str, contract):
+        # Keep explicit API reruns available. Scheduled polls reuse validated
+        # results only while the complete financial input is unchanged.
+        prior = self.workflow.result_repo.get_by_symbol(symbol)
+        if (prior and prior.status == "completed" and prior.llm_analysis
+                and prior.contract_data == contract.model_dump()):
+            try:
+                structured = json.loads(prior.llm_analysis)
+            except (ValueError, TypeError):
+                structured = None
+            if isinstance(structured, dict) and structured:
+                return {
+                    "reused": True, "persisted_id": prior.id, "status": prior.status,
+                    "structured_analysis": structured, "llm_analysis_valid": True,
+                    "score": prior.score, "score_explanation": prior.score_explanation,
+                }
+        state = self.workflow.run(symbol, contract=contract)
 
         self._stage_log(
             "ai_workflow",
@@ -545,6 +609,7 @@ class PipelineService:
         self,
         symbol: str,
         state: dict,
+        seq_number: str,
         company_name: str | None = None,
         market_cap: str | None = None,
     ):
@@ -559,8 +624,6 @@ class PipelineService:
             )
             return None
 
-        latest = self.financial_repo.get_latest_result(symbol)
-        seq_number = latest.seq_number if latest else None
 
         vector_service = self._get_vector_service()
 
