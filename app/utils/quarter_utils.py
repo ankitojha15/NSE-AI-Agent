@@ -172,3 +172,43 @@ def derive_period(raw_data):
             return period
 
     return None
+
+
+def reporting_basis(value):
+    """Normalize both integrated and historical NSE reporting flags."""
+    flag = str(value or "").strip().lower().replace("-", " ")
+    if flag in {"no", "n"} or "non consolidated" in flag or "standalone" in flag:
+        return "Standalone"
+    if flag in {"yes", "y"} or "consolidated" in flag:
+        return "Consolidated"
+    return "Unknown"
+
+
+def filing_order(raw):
+    """Rank revisions by publication time, then numeric sequence ID."""
+    stamp = raw.get("creation_Date") or raw.get("broadcastDate") or ""
+    for fmt in ("%d-%b-%Y %H:%M:%S", "%d-%b-%Y", "%Y-%m-%d %H:%M:%S"):
+        try:
+            published = datetime.strptime(str(stamp), fmt)
+            break
+        except ValueError:
+            continue
+    else:
+        published = datetime.min
+    seq = str(raw.get("seq_Id") or raw.get("seqNumber") or "")
+    return published, int(seq) if seq.isdecimal() else 0
+
+
+def exact_column(data, key, start, end):
+    """Validate a comparative column against the requested reporting dates."""
+    column = (data.get("comparatives") or {}).get(key) or {}
+    if (
+        column.get("period_from") == start.strftime("%Y-%m-%d")
+        and column.get("period_to") == end.strftime("%Y-%m-%d")
+        and not column.get("is_cumulative")
+        and column.get("sales") is not None
+        and column.get("net_profit") is not None
+        and column.get("currency") == data.get("currency")
+    ):
+        return column
+    return None
