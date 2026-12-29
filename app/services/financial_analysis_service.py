@@ -1,4 +1,5 @@
 import calendar
+import math
 import json
 from datetime import datetime
 
@@ -6,14 +7,9 @@ from app.repositories.financial_result_repository import (
     FinancialResultRepository
 )
 from app.utils.logger import logger
-from app.utils.quarter_utils import quarter_label
+from app.utils.quarter_utils import exact_column, filing_order, quarter_label, reporting_basis
 
-print("### FINANCIAL_ANALYSIS_SERVICE LOADED ###")
-
-# Simple in-memory cache for YoY historical lookups to avoid
-# duplicate NSE calls when compare_latest_results is invoked
-# multiple times for the same company in one pipeline run.
-_yoy_cache: dict = {}
+from app.services.feed_sync_service import FeedSyncService
 
 # --- Unit normalization (crore) ---
 # XBRL parser normalizes monetary values to crore (÷10M) for
@@ -143,7 +139,8 @@ class FinancialAnalysisService:
             return None
 
         try:
-            return float(value)
+            number = float(value)
+            return number if math.isfinite(number) else None
         except (TypeError, ValueError):
             return None
 
@@ -195,6 +192,8 @@ class FinancialAnalysisService:
         # Use the financial_data's own unit marker to decide if already normalized
         out = {}
         for k, v in raw_financial.items():
+            if k == "comparatives":
+                continue
             if k in ("currency", "unit", "conversion_factor"):
                 out[k] = v
                 continue
@@ -211,119 +210,8 @@ class FinancialAnalysisService:
 
     @staticmethod
     def _basis_of(result):
-        """Return 'Consolidated', 'Standalone' or 'Unknown'."""
-        value = (
-            result.consolidated
-            or (result.raw_data or {}).get("consolidated")
-            or ""
-        ).strip().lower()
-
-        if "non-consolidated" in value or "standalone" in value:
-            return "Standalone"
-        if "consolidated" in value:
-            return "Consolidated"
-        return "Unknown"
-
-    @staticmethod
-    def _is_quarter_period(from_date, to_date):
-        if from_date is None or to_date is None:
-            return False
-        days = (to_date - from_date).days + 1
-        return 80 <= days <= 100
-
-    def _quarter_index(self, symbol):
-        """
-        Return {(from_date, to_date): {basis: result}} for a company.
-
-        One row is kept for each reporting basis. The newest row wins
-        when NSE publishes a revision.
-        """
-        from app.utils.quarter_utils import derive_period
-
-        index = {}
-
-        for result in self.repository.get_company_history(symbol):
-            period = derive_period(result.raw_data or {})
-
-            if not period:
-                continue
-
-            from_date = self._parse_date(period[0])
-            to_date = self._parse_date(period[1])
-
-            if not self._is_quarter_period(from_date, to_date):
-                continue
-
-            key = (from_date, to_date)
-            basis = self._basis_of(result)
-            bucket = index.setdefault(key, {})
-            current = bucket.get(basis)
-
-            if current is None or (result.id or 0) > (current.id or 0):
-                bucket[basis] = result
-
-        return index
-
-    @staticmethod
-    def _choose_basis(bucket, preferred_basis):
-        """Choose a row from a quarter bucket on the preferred basis."""
-        if not bucket:
-            return None
-        if preferred_basis in bucket:
-            return bucket[preferred_basis]
-        if "Consolidated" in bucket:
-            return bucket["Consolidated"]
-        if "Standalone" in bucket:
-            return bucket["Standalone"]
-        return next(iter(bucket.values()))
-
-    def _collect_quarters(self, symbol, basis=None):
-        """
-        Return validated, deduplicated quarters for a company,
-        latest reporting period first.
-
-        Each item is:
-            {
-                "result": FinancialResult,
-                "from_date": datetime,
-                "to_date": datetime,
-                "basis": str,
-            }
-
-        Rules:
-        - Invalid or unusable reporting periods are excluded.
-        - A period is quarterly only when its duration is 80-100 days.
-        - Duplicate filings for the same quarter are counted once.
-        - Uses derive_period so legacy rows with only qe_Date are
-          not silently dropped.
-        """
-        index = self._quarter_index(symbol)
-        preferred = basis
-
-        if preferred is None:
-            preferred = "Consolidated"
-
-        items = []
-
-        for (from_date, to_date), bucket in index.items():
-            result = self._choose_basis(bucket, preferred)
-
-            if result is None:
-                continue
-
-            items.append(
-                {
-                    "result": result,
-                    "from_date": from_date,
-                    "to_date": to_date,
-                    "basis": self._basis_of(result),
-                }
-            )
-
-        return sorted(
-            items,
-            key=lambda item: item["from_date"],
-            reverse=True,
+        return reporting_basis(
+            result.consolidated or (result.raw_data or {}).get("consolidated")
         )
 
     # ----------------------------------------------------------
@@ -412,10 +300,16 @@ class FinancialAnalysisService:
             return results.get("data") or results.get("results") or []
         return results or []
 
-    def _collect_exact_yoy_matches(self, candidates: list, target_from, target_to) -> list:
+    def _collect_exact_yoy_matches(self, candidates: list, target_from, target_to, symbol) -> list:
         """Return all candidates whose derived period exactly equals the YoY target."""
         matches = []
         for cand in candidates:
+            if not isinstance(cand, dict):
+                continue
+            if (cand.get("symbol") or cand.get("sym")) != symbol:
+                continue
+            if not (cand.get("seqNumber") or cand.get("seq_Id")):
+                continue
             if not self._is_quarterly_candidate(cand):
                 continue
             raw_from = cand.get("fromDate")
@@ -430,7 +324,13 @@ class FinancialAnalysisService:
             if c_from is None or c_to is None:
                 continue
             if c_from == target_from and c_to == target_to:
-                matches.append((cand, c_from, c_to))
+                # Persist canonical dates even when NSE returns numeric dates.
+                normalized = dict(
+                    cand, symbol=symbol, qe_Date=c_to.strftime("%d-%b-%Y"),
+                    fromDate=c_from.strftime("%d-%b-%Y"),
+                    toDate=c_to.strftime("%d-%b-%Y"),
+                )
+                matches.append((normalized, c_from, c_to))
         return matches
 
     @staticmethod
@@ -442,24 +342,13 @@ class FinancialAnalysisService:
         """
         if not matches:
             return None
-        if len(matches) == 1:
-            return matches[0]
-        # Prefer same consolidated/standalone basis as latest
-        if latest_consolidated:
-            for cand, c_from, c_to in matches:
-                if cand.get("consolidated") == latest_consolidated:
-                    return (cand, c_from, c_to)
-            for cand, c_from, c_to in matches:
-                if (cand.get("consolidated") or "").lower() == (latest_consolidated or "").lower():
-                    return (cand, c_from, c_to)
-        # Fallback: deterministic by seqNumber
-        def _seq_key(item):
-            cand = item[0]
-            return str(cand.get("seqNumber") or cand.get("seq_Id") or "")
-        matches.sort(key=_seq_key)
-        return matches[0]
+        preferred = reporting_basis(latest_consolidated)
+        return max(matches, key=lambda item: (
+            reporting_basis(item[0].get("consolidated")) == preferred,
+            filing_order(item[0]),
+        ))
 
-    def _persist_yoy_candidate(self, cand: dict, c_from, c_to, symbol: str, cache_key):
+    def _persist_yoy_candidate(self, cand: dict, c_from, c_to, symbol: str):
         """XBRL extraction + duplicate-safe persistence for a YoY candidate."""
         seq = cand.get("seqNumber") or cand.get("seq_Id")
         if seq and not self.repository.exists(str(seq)):
@@ -489,7 +378,6 @@ class FinancialAnalysisService:
                     symbol, seq, c_from.strftime("%d-%b-%Y"), c_to.strftime("%d-%b-%Y"),
                 )
                 item = {"result": created, "from_date": c_from, "to_date": c_to}
-                _yoy_cache[cache_key] = item
                 return item
             except Exception:
                 logger.warning(
@@ -500,11 +388,44 @@ class FinancialAnalysisService:
             existing = self.repository.get_by_seq_number(str(seq)) if seq else None
             if existing:
                 item = {"result": existing, "from_date": c_from, "to_date": c_to}
-                _yoy_cache[cache_key] = item
                 return item
         return None
 
-    def _yoy_historical_lookup(self, symbol: str, target_from, target_to):
+    def backfill_missing_quarters(self, symbol, targets, nse):
+        """Use one NSE history request for both missing comparison periods."""
+        if not targets["latest"]:
+            return
+        latest, start, end = targets["latest"]
+        missing = [months for key, months in (("previous", -3), ("yoy", -12))
+                   if key not in targets.get("embedded", {})
+                   and (targets[key] is None or self._basis_of(targets[key][0]) != targets["basis"])]
+        if not missing:
+            return
+
+        # FeedSyncService uses dates. Historical matches use datetimes.
+        start = datetime.combine(start, datetime.min.time())
+        end = datetime.combine(end, datetime.min.time())
+        try:
+            response = nse.get_financial_results(symbol=symbol, period="Quarterly")
+        except Exception:
+            logger.warning("Quarter history unavailable for %s", symbol, exc_info=True)
+            return
+
+        candidates = self._extract_candidates(response)
+        inserted = 0
+        for months in missing:
+            matches = self._collect_exact_yoy_matches(
+                candidates, self._add_months(start, months),
+                self._add_months(end, months), symbol,
+            )
+            chosen = self._choose_best_yoy_candidate(matches, targets["basis"])
+            if chosen and reporting_basis(chosen[0].get("consolidated")) == targets["basis"]:
+                # Store metadata first. FeedSyncService handles XBRL parsing.
+                self.repository.create(chosen[0])
+                inserted += 1
+        return inserted
+
+    def _yoy_historical_lookup(self, symbol: str, target_from, target_to, latest_basis):
         """
         Try to find the YoY quarter beyond the current DB.
 
@@ -514,23 +435,8 @@ class FinancialAnalysisService:
              filtered locally for exact target period.
 
         Only exact (from_date, to_date) quarterly matches are accepted.
-        Results are cached per (symbol, target period) within the process.
+        Persisted quarters are reused. Retry misses on later runs.
         """
-        cache_key = (symbol, target_from.strftime("%Y%m%d"), target_to.strftime("%Y%m%d"))
-        if cache_key in _yoy_cache:
-            return _yoy_cache[cache_key]
-
-        # Determine latest's reporting basis for deterministic choice
-        latest_basis = None
-        try:
-            latest_rows = self.repository.get_company_history(symbol)
-            if latest_rows:
-                latest_basis = (latest_rows[0].raw_data or {}).get("consolidated")
-                if not latest_basis:
-                    latest_basis = latest_rows[0].consolidated
-        except Exception:
-            pass
-
         from_str = target_from.strftime("%d-%m-%Y")
         to_str = target_to.strftime("%d-%m-%Y")
         total_checked = 0
@@ -554,7 +460,7 @@ class FinancialAnalysisService:
                 results = []
             candidates = self._extract_candidates(results)
             total_checked += len(candidates)
-            matches = self._collect_exact_yoy_matches(candidates, target_from, target_to)
+            matches = self._collect_exact_yoy_matches(candidates, target_from, target_to, symbol)
             if matches:
                 chosen = self._choose_best_yoy_candidate(matches, latest_basis)
                 cand, c_from, c_to = chosen
@@ -562,7 +468,7 @@ class FinancialAnalysisService:
                     "YOY MATCH: FOUND | symbol: %s | source: date-filtered | seq=%s | period: %s → %s | candidates exact: %d/%d",
                     symbol, cand.get("seqNumber") or cand.get("seq_Id"), c_from.strftime("%d-%b-%Y"), c_to.strftime("%d-%b-%Y"), len(matches), len(candidates),
                 )
-                persisted = self._persist_yoy_candidate(cand, c_from, c_to, symbol, cache_key)
+                persisted = self._persist_yoy_candidate(cand, c_from, c_to, symbol)
                 if persisted:
                     return persisted
 
@@ -578,7 +484,7 @@ class FinancialAnalysisService:
                 results2 = []
             candidates2 = self._extract_candidates(results2)
             total_checked += len(candidates2)
-            matches2 = self._collect_exact_yoy_matches(candidates2, target_from, target_to)
+            matches2 = self._collect_exact_yoy_matches(candidates2, target_from, target_to, symbol)
             if matches2:
                 chosen = self._choose_best_yoy_candidate(matches2, latest_basis)
                 cand, c_from, c_to = chosen
@@ -586,7 +492,7 @@ class FinancialAnalysisService:
                     "YOY MATCH: FOUND | symbol: %s | source: symbol-only | seq=%s | period: %s → %s | candidates exact: %d/%d",
                     symbol, cand.get("seqNumber") or cand.get("seq_Id"), c_from.strftime("%d-%b-%Y"), c_to.strftime("%d-%b-%Y"), len(matches2), len(candidates2),
                 )
-                persisted = self._persist_yoy_candidate(cand, c_from, c_to, symbol, cache_key)
+                persisted = self._persist_yoy_candidate(cand, c_from, c_to, symbol)
                 if persisted:
                     return persisted
 
@@ -594,22 +500,20 @@ class FinancialAnalysisService:
                 "YOY MATCH: NOT FOUND after historical search | symbol: %s | target: %s → %s | candidates checked total: %d (date-filtered: %d, symbol-only: %d)",
                 symbol, from_str, to_str, total_checked, len(candidates), len(candidates2) if 'candidates2' in locals() else 0,
             )
-            _yoy_cache[cache_key] = None
         except Exception:
             logger.warning(
                 "YOY HISTORICAL SEARCH FAILED | symbol: %s",
                 symbol, exc_info=True,
             )
-            _yoy_cache[cache_key] = None
 
-        return _yoy_cache.get(cache_key)
+        return None
 
     @staticmethod
     def _has_core_metrics(data):
         data = FinancialAnalysisService._as_dict(data)
 
         # A cumulative half-year period is not a quarter.
-        if data.get("is_cumulative"):
+        if data.get("is_cumulative") or data.get("mislabelled_cumulative"):
             return False
 
         return (
@@ -617,7 +521,7 @@ class FinancialAnalysisService:
             and data.get("net_profit") is not None
         )
 
-    def _ensure_financial_data(self, item):
+    def _ensure_financial_data(self, item, *, allow_download=True):
         """
         Return normalized data for a selected quarter.
 
@@ -625,15 +529,21 @@ class FinancialAnalysisService:
         filing once and save the result. This repairs old rows and
         bank/insurance rows that the older parser could not read.
         """
+        if item.get("column"):
+            return self._normalized_data(item["column"])
         result = item["result"]
         data = self._as_dict(result.financial_data)
+
+        # Scheduled preparation already attempted these filings.
+        if not allow_download:
+            if data.get("is_cumulative") or data.get("mislabelled_cumulative"):
+                return {}
+            return self._normalized_data(data, result.raw_data or {})
 
         if data.get("is_cumulative"):
             # Convert H1 cumulative data to a single quarter
             # (H1 - Q1), then read the row again.
             try:
-                from app.services.feed_sync_service import FeedSyncService
-
                 FeedSyncService(self.db).ensure_company(result.symbol)
                 current = self.repository.get_by_seq_number(
                     result.seq_number
@@ -664,11 +574,9 @@ class FinancialAnalysisService:
                 from app.services.xbrl_service import XBRLService
 
                 xml = XBRLService().download_xbrl(url)
-                parsed = XBRLParser().extract_financial_data(
-                    XBRLParser().parse(xml),
-                    expected_from=item["from_date"].strftime("%d-%b-%Y"),
-                    expected_to=item["to_date"].strftime("%d-%b-%Y"),
-                    allow_cumulative=True,
+                parser = XBRLParser()
+                parsed = parser.extract_with_comparatives(
+                    parser.parse(xml), item["from_date"], item["to_date"]
                 )
 
                 if isinstance(parsed, dict) and parsed:
@@ -678,10 +586,6 @@ class FinancialAnalysisService:
                     data = parsed
 
                     if parsed.get("is_cumulative"):
-                        from app.services.feed_sync_service import (
-                            FeedSyncService,
-                        )
-
                         FeedSyncService(self.db).ensure_company(
                             result.symbol
                         )
@@ -700,9 +604,11 @@ class FinancialAnalysisService:
                     exc_info=True,
                 )
 
+        if data.get("is_cumulative") or data.get("mislabelled_cumulative"):
+            return {}
         return self._normalized_data(data, result.raw_data or {})
 
-    def compare_latest_results(self, symbol: str):
+    def compare_latest_results(self, symbol: str, *, lookup_missing=True):
         """
         Compare the latest quarter of a company:
 
@@ -715,7 +621,8 @@ class FinancialAnalysisService:
         No approximate period is ever used. When an exact quarter is
         missing, the comparison is empty and a reason is returned.
         """
-        index = self._quarter_index(symbol)
+        feed = FeedSyncService(self.db)
+        targets = feed.select_target_quarters(symbol)
 
         empty = {
             "symbol": symbol,
@@ -742,55 +649,35 @@ class FinancialAnalysisService:
             },
         }
 
-        if not index:
+        if not targets["latest"]:
             return empty
 
-        # ----------------------------------------------------------
-        # Latest quarter and reporting basis
-        # ----------------------------------------------------------
-
-        latest_key = max(index, key=lambda key: key[1])
-        latest_bucket = index[latest_key]
-
-        if "Consolidated" in latest_bucket:
-            basis = "Consolidated"
-        elif "Standalone" in latest_bucket:
-            basis = "Standalone"
-        else:
-            basis = next(iter(latest_bucket))
-
-        latest_row = self._choose_basis(latest_bucket, basis)
-
-        if latest_row is None:
-            return empty
-
+        latest_row, start, end = targets["latest"]
+        basis = targets["basis"]
+        latest_key = (datetime.combine(start, datetime.min.time()),
+                      datetime.combine(end, datetime.min.time()))
         latest = {
-            "result": latest_row,
-            "from_date": latest_key[0],
-            "to_date": latest_key[1],
-            "basis": self._basis_of(latest_row),
+            "result": latest_row, "from_date": latest_key[0],
+            "to_date": latest_key[1], "basis": basis,
         }
+        latest_data = self._ensure_financial_data(latest, allow_download=lookup_missing)
 
-        # ----------------------------------------------------------
-        # Exact previous quarter (QoQ)
-        # ----------------------------------------------------------
+        def comparison_item(name, dates):
+            target = targets[name]
+            # Prefer the original matching filing, then the comparative
+            # column in the latest XBRL. Preserve the actual source ID.
+            column = exact_column(self._as_dict(latest_row.financial_data), name, *dates)
+            if column and (not feed._usable_quarter(target)
+                           or self._basis_of(target[0]) != basis):
+                return {"result": latest_row, "basis": basis, "column": column,
+                        "from_date": dates[0], "to_date": dates[1]}
+            if target:
+                return {"result": target[0], "basis": self._basis_of(target[0]),
+                        "from_date": dates[0], "to_date": dates[1]}
+            return None
 
-        previous_key = (
-            self._add_months(latest_key[0], -3),
-            self._add_months(latest_key[1], -3),
-        )
-
-        previous = None
-
-        if previous_key in index:
-            row = self._choose_basis(index[previous_key], basis)
-            if row is not None:
-                previous = {
-                    "result": row,
-                    "from_date": previous_key[0],
-                    "to_date": previous_key[1],
-                    "basis": self._basis_of(row),
-                }
+        previous_key = tuple(self._add_months(d, -3) for d in latest_key)
+        previous = comparison_item("previous", previous_key)
 
         qoq_search_exhausted = False
         qoq_search_reason = None
@@ -798,8 +685,8 @@ class FinancialAnalysisService:
         if previous is None:
             # Exact historical lookup only. No approximate match.
             previous = self._yoy_historical_lookup(
-                symbol, previous_key[0], previous_key[1]
-            )
+                symbol, previous_key[0], previous_key[1], basis
+            ) if lookup_missing else None
 
             if previous is not None:
                 previous["basis"] = self._basis_of(previous["result"])
@@ -827,25 +714,15 @@ class FinancialAnalysisService:
             self._add_months(latest_key[1], -12),
         )
 
-        yoy = None
-
-        if yoy_key in index:
-            row = self._choose_basis(index[yoy_key], basis)
-            if row is not None:
-                yoy = {
-                    "result": row,
-                    "from_date": yoy_key[0],
-                    "to_date": yoy_key[1],
-                    "basis": self._basis_of(row),
-                }
+        yoy = comparison_item("yoy", yoy_key)
 
         yoy_search_exhausted = False
         yoy_search_reason = None
 
         if yoy is None:
             yoy = self._yoy_historical_lookup(
-                symbol, yoy_key[0], yoy_key[1]
-            )
+                symbol, yoy_key[0], yoy_key[1], basis
+            ) if lookup_missing else None
 
             if yoy is not None:
                 yoy["basis"] = self._basis_of(yoy["result"])
@@ -873,11 +750,24 @@ class FinancialAnalysisService:
         # Normalize and compare
         # ----------------------------------------------------------
 
-        latest_data = self._ensure_financial_data(latest)
         previous_data = (
-            self._ensure_financial_data(previous) if previous else {}
+            self._ensure_financial_data(previous, allow_download=lookup_missing) if previous else {}
         )
-        yoy_data = self._ensure_financial_data(yoy) if yoy else {}
+        yoy_data = self._ensure_financial_data(yoy, allow_download=lookup_missing) if yoy else {}
+
+        if previous and previous["basis"] != basis:
+            previous_data = {}
+            qoq_search_reason = "Previous quarter uses a different reporting basis"
+        if yoy and yoy["basis"] != basis:
+            yoy_data = {}
+            yoy_search_reason = "Prior year uses a different reporting basis"
+
+        if previous_data and previous_data.get("currency", "INR") != latest_data.get("currency", "INR"):
+            previous_data = {}
+            qoq_search_reason = "Previous quarter uses a different currency"
+        if yoy_data and yoy_data.get("currency", "INR") != latest_data.get("currency", "INR"):
+            yoy_data = {}
+            yoy_search_reason = "Prior year uses a different currency"
 
         if not latest_data:
             unusable = (
@@ -943,6 +833,8 @@ class FinancialAnalysisService:
             "symbol": symbol,
             "basis": basis,
             "basis_mixed": basis_mixed,
+            "embedded_periods": [name for name, item in (("previous", previous), ("yoy", yoy))
+                                 if item and item.get("column")],
 
             "latest_seq": latest["result"].seq_number,
             "latest_date": latest["result"].filing_date,
