@@ -9,6 +9,7 @@ from app.core.config import settings
 from app.database.database import Base
 from app.models.company import Company
 from app.models.financial_results import FinancialResult
+from app.models.result_monitor import ResultMonitor
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
