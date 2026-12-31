@@ -1,4 +1,5 @@
 import math
+from decimal import Decimal, InvalidOperation
 from datetime import timedelta
 import xml.etree.ElementTree as ET
 
@@ -66,7 +67,7 @@ class XBRLParser:
 
     def _to_number(self, value):
         """
-        Convert XBRL value into float.
+        Convert XBRL value into a decimal.
 
         Returns None if conversion fails.
         """
@@ -75,8 +76,8 @@ class XBRLParser:
             return None
 
         try:
-            return float(value)
-        except (TypeError, ValueError):
+            return Decimal(value)
+        except (TypeError, ValueError, InvalidOperation):
             return None
 
     def _extract_units(self, root):
@@ -138,7 +139,7 @@ class XBRLParser:
             # never be scaled to crore.
             if "PerShare" in measure:
                 return value
-            return round(value / CRORE, 2)
+            return value / CRORE
 
         return value
 
@@ -211,6 +212,8 @@ class XBRLParser:
 
         for key, value in list(data.items()):
 
+            if isinstance(value, Decimal):
+                value = data[key] = float(value)
             if isinstance(value, float) and not math.isfinite(value):
                 data[key] = None
 
@@ -330,6 +333,7 @@ class XBRLParser:
             "TaxExpense": ("tax", 100),
 
             # Net profit (general, bank and insurance taxonomies)
+            "ProfitOrLossAttributableToOwnersOfParent": ("parent_pat", 100),
             "ProfitLossForPeriod": ("net_profit", 100),
             "ProfitLossForThePeriod": ("net_profit", 100),
             "ProfitLossForPeriodFromContinuingOperations": ("net_profit", 95),
@@ -427,7 +431,7 @@ class XBRLParser:
 
                 value = self._to_number(element.text)
 
-                if value is None or not math.isfinite(value):
+                if value is None or not value.is_finite():
                     continue
                 measure = units.get(element.get("unitRef"))
                 if metric_key in {"basic_eps", "diluted_eps"}:
@@ -441,8 +445,8 @@ class XBRLParser:
                 if "total_income" in collected:
                     collected["sales"] = collected["total_income"]
                 elif "interest_earned" in collected:
-                    collected["sales"] = round(
-                        collected["interest_earned"] + collected.get("other_income", 0), 2
+                    collected["sales"] = (
+                        collected["interest_earned"] + collected.get("other_income", 0)
                     )
             return collected
 
@@ -497,12 +501,7 @@ class XBRLParser:
             and finance_cost is not None
             and depreciation is not None
         ):
-            data["ebitda"] = round(
-                profit_before_tax
-                + finance_cost
-                + depreciation,
-                2
-            )
+            data["ebitda"] = profit_before_tax + finance_cost + depreciation
 
         # Operating Profit
         # Remove non-operating income. Keep a value that came
@@ -513,37 +512,21 @@ class XBRLParser:
             and data.get("ebitda") is not None
             and other_income is not None
         ):
-            data["operating_profit"] = round(
-                data["ebitda"]
-                - other_income,
-                2
-            )
+            data["operating_profit"] = data["ebitda"] - other_income
 
         # Operating Profit Margin (OPM)
         if (
             sales
             and data.get("operating_profit") is not None
         ):
-            data["opm"] = round(
-                (
-                    data["operating_profit"]
-                    / sales
-                ) * 100,
-                2
-            )
+            data["opm"] = data["operating_profit"] * 100 / sales
 
         # Net Profit Margin
         if (
             sales
             and net_profit is not None
         ):
-            data["net_profit_margin"] = round(
-                (
-                    net_profit
-                    / sales
-                ) * 100,
-                2
-            )
+            data["net_profit_margin"] = net_profit * 100 / sales
 
         # ---------------------------------------------------------
         # Validation and metadata
