@@ -21,6 +21,7 @@ Two jobs:
 """
 
 import calendar
+from decimal import Decimal
 import json
 import threading
 import time
@@ -51,7 +52,7 @@ FLOW_METRICS = (
     "sales", "revenue", "total_income", "interest_earned",
     "other_income", "total_expenses", "employee_expense",
     "finance_cost", "depreciation", "profit_before_tax", "tax",
-    "ebitda", "operating_profit", "net_profit",
+    "ebitda", "operating_profit", "net_profit", "parent_pat",
 )
 
 
@@ -419,7 +420,7 @@ class FeedSyncService:
         if data.get("unit") != "crore" and data.get("conversion_factor") != 10_000_000:
             monetary = (
                 "sales", "revenue", "total_income", "other_income",
-                "ebitda", "operating_profit", "net_profit",
+                "ebitda", "operating_profit", "net_profit", "parent_pat",
                 "profit_before_tax", "tax",
             )
             for key in monetary:
@@ -491,7 +492,7 @@ class FeedSyncService:
             cum_value = cumulative.get(metric)
             prev_value = previous.get(metric)
             if cum_value is not None and prev_value is not None:
-                quarter[metric] = round(cum_value - prev_value, 2)
+                quarter[metric] = Decimal(str(cum_value)) - Decimal(str(prev_value))
 
         if quarter.get("sales") is None or quarter.get("net_profit") is None:
             return None
@@ -499,15 +500,12 @@ class FeedSyncService:
         sales = quarter["sales"]
 
         if quarter.get("operating_profit") is not None and sales:
-            quarter["opm"] = round(
-                quarter["operating_profit"] / sales * 100, 2
-            )
+            quarter["opm"] = quarter["operating_profit"] * 100 / sales
 
         if quarter.get("net_profit") is not None and sales:
-            quarter["net_profit_margin"] = round(
-                quarter["net_profit"] / sales * 100, 2
-            )
+            quarter["net_profit_margin"] = quarter["net_profit"] * 100 / sales
 
+        quarter = {key: float(value) for key, value in quarter.items()}
         quarter["currency"] = cumulative.get("currency", "INR")
         quarter["unit"] = "crore"
         quarter["conversion_factor"] = 10_000_000
