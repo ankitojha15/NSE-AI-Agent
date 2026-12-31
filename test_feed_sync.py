@@ -295,3 +295,78 @@ if __name__ == "__main__":
     test_cumulative_xbrl_period_is_flagged()
     test_bank_xbrl_tags()
     print("ALL FEED SYNC TESTS PASSED")
+
+
+def test_precision_survives_storage_until_comparison():
+    parser = XBRLParser()
+    root = parser.parse("""
+    <root>
+      <context id="Q"><period><startDate>2026-07-01</startDate>
+        <endDate>2026-09-30</endDate></period></context>
+      <unit id="INR"><measure>iso4217:INR</measure></unit>
+      <RevenueFromOperations contextRef="Q" unitRef="INR">2381554000</RevenueFromOperations>
+      <ProfitLossForPeriod contextRef="Q" unitRef="INR">136400000</ProfitLossForPeriod>
+      <ProfitBeforeTax contextRef="Q" unitRef="INR">194562000</ProfitBeforeTax>
+      <FinanceCosts contextRef="Q" unitRef="INR">41989000</FinanceCosts>
+      <DepreciationDepletionAndAmortisationExpense contextRef="Q" unitRef="INR">53859000</DepreciationDepletionAndAmortisationExpense>
+      <OtherIncome contextRef="Q" unitRef="INR">13148000</OtherIncome>
+    </root>""")
+    latest = parser.extract_financial_data(root, "2026-07-01", "2026-09-30")
+    assert latest["sales"] == 238.1554
+    assert latest["ebitda"] == 29.041
+    with make_db() as db:
+        seed(db, [
+            filing("ABC", "30-Sep-2026", 1, latest),
+            filing("ABC", "30-Jun-2026", 2, {"sales": 244.7203, "net_profit": 17.744}),
+            filing("ABC", "30-Sep-2025", 3, {"sales": 230.7829, "net_profit": 17.3511}),
+        ])
+        report = FinancialAnalysisService(db).compare_latest_results("ABC", lookup_missing=False)
+    assert report["latest"]["ebitda"] == 29.04
+    assert report["latest"]["operating_profit"] == 27.73
+    assert report["latest"]["opm"] == 11.64
+    assert report["yoy"]["sales"] == {
+        "latest": 238.16, "previous": 230.78, "growth_percent": 3.19,
+    }
+    assert report["qoq"]["net_profit"]["growth_percent"] == -23.13
+
+
+def test_margin_change_and_cumulative_precision():
+    quarter = FeedSyncService._subtract_quarters(
+        {"sales": 20.2345, "net_profit": 4.5678},
+        {"sales": 10.1111, "net_profit": 2.2222},
+    )
+    assert quarter["sales"] == 10.1234
+    assert quarter["net_profit"] == 2.3456
+    result = FinancialAnalysisService(None)._compare_metrics(
+        {"opm": 11.644, "sales": 1.005}, {"opm": 13.236, "sales": 1}
+    )
+    assert result["opm"] == {"latest": 11.64, "previous": 13.24, "change": -1.59}
+    assert result["sales"]["latest"] == 1.01
+
+
+def test_parent_pat_is_separate_and_never_inferred():
+    from app.services.telegram_service import TelegramService
+
+    parser = XBRLParser()
+    root = parser.parse("""
+    <root>
+      <context id="Q"><period><startDate>2026-07-01</startDate>
+        <endDate>2026-09-30</endDate></period></context>
+      <unit id="INR"><measure>iso4217:INR</measure></unit>
+      <RevenueFromOperations contextRef="Q" unitRef="INR">15015300000</RevenueFromOperations>
+      <ProfitLossForPeriod contextRef="Q" unitRef="INR">7247000000</ProfitLossForPeriod>
+      <ProfitOrLossAttributableToOwnersOfParent contextRef="Q" unitRef="INR">7256500000</ProfitOrLossAttributableToOwnersOfParent>
+    </root>""")
+    latest = parser.extract_financial_data(root, "2026-07-01", "2026-09-30")
+    compare = FinancialAnalysisService(None)._compare_metrics
+    qoq = compare(latest, {"net_profit": 735.04, "parent_pat": 735.04})
+    assert qoq["net_profit"]["growth_percent"] == -1.41
+    assert qoq["parent_pat"]["growth_percent"] == -1.28
+    yoy = compare(latest, {"net_profit": 471.339})
+    assert "parent_pat" not in yoy
+    message = TelegramService()._build_message("ABC", {
+        "basis": "Consolidated", "latest": latest, "qoq": qoq, "yoy": yoy,
+    }, {})
+    assert "Total PAT (Net Profit): 724.70" in message
+    assert "PAT attributable to parent owners: 725.65" in message
+    assert "PAT attributable to parent owners: comparison unavailable" in message
