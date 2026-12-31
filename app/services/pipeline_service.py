@@ -38,6 +38,7 @@ from app.services.financial_contract_service import (
 from app.services.feed_sync_service import FeedSyncService
 from app.services.financial_insight_service import FinancialInsightService
 from app.services.nse_service import NseService
+from app.services.result_monitor import completed_quarter, eligible_filings, now_ist
 from app.services.report_quality import quarter_end, review_reasons
 from app.services.telegram_service import TelegramService
 from app.services.vector_service import VectorService
@@ -94,7 +95,7 @@ class PipelineService:
     # Entry point
     # ----------------------------------------------------------
 
-    def run(self, max_pages: int = 50, max_companies: int | None = None, *, comparisons_only=False):
+    def run(self, max_pages: int = 50, max_companies: int | None = None, *, comparisons_only=False, new_results_only=False):
         """
         Run the full pipeline once.
 
@@ -102,7 +103,10 @@ class PipelineService:
         entry per processed company, plus overall success flags.
         """
 
+        if new_results_only and comparisons_only:
+            raise ValueError("Comparison exports cannot activate live monitoring")
         started = time.monotonic()
+        poll_started = now_ist() if new_results_only else None
 
         summary = {
             "success": False,
@@ -153,11 +157,19 @@ class PipelineService:
 
         # Stages 5-10 - per company
         # A failed discovery must not publish stale reports as fresh results.
-        symbols = [] if filings_err or store_err else self._candidate_symbols()
+        symbols = []
 
         # Determine the reporting cycle before applying any smoke-test limit.
         dates = (quarter_end(r.get("qe_Date") or r.get("toDate")) for r in self._filings)
         self.target_end = max(filter(None, dates), default=None)
+        eligible = None
+        if new_results_only:
+            self.target_end = completed_quarter(poll_started)
+            if not (company_sync_err or filings_err or store_err or xbrl_err):
+                eligible = eligible_filings(self.db, self.financial_repo, self._filings, poll_started)
+                symbols = sorted(eligible)
+        elif not (filings_err or store_err):
+            symbols = self._candidate_symbols()
         summary["target_quarter_end"] = self.target_end.isoformat() if self.target_end else None
 
         if max_companies is not None:
@@ -166,7 +178,12 @@ class PipelineService:
         self.feed_sync.failed_downloads.clear()
         for position, symbol in enumerate(symbols, start=1):
             print(f"[{position}/{len(symbols)}] {symbol}", flush=True)
-            company = self._process_company(symbol, comparisons_only=comparisons_only)
+            company = self._process_company(
+                symbol, comparisons_only=comparisons_only,
+                allowed_ids=eligible[symbol] if eligible is not None else None,
+            )
+            if new_results_only and company["status"] == "ok" and company.get("telegram_status") not in ("sent", "duplicate"):
+                company.update(status="failed", error="Telegram delivery not confirmed")
             summary["companies"].append(company)
 
             if company["status"] == "ok":
@@ -190,7 +207,7 @@ class PipelineService:
         summary["ended_at"] = datetime.now(timezone.utc).isoformat()
         summary["duration_seconds"] = round(time.monotonic() - started, 2)
         summary["fatal_stage_errors"] = fatal_errors
-        summary["success"] = not fatal_errors
+        summary["success"] = not fatal_errors and not (new_results_only and summary["companies_failed"])
 
         logger.info(
             "PIPELINE SUMMARY | success: %s | companies: "
@@ -392,7 +409,7 @@ class PipelineService:
 
         return company_name, market_cap
 
-    def _process_company(self, symbol: str, *, comparisons_only=False):
+    def _process_company(self, symbol: str, *, comparisons_only=False, allowed_ids=None):
         result = {
             "symbol": symbol,
             "company_name": None,
@@ -468,6 +485,8 @@ class PipelineService:
                     and self.feed_sync.refresh_comparatives(targets["latest"])):
                 analysis = self._metrics_and_insights(symbol)
                 reasons = review_reasons(analysis, self.target_end)
+            if allowed_ids is not None and str(analysis.get("latest_seq")) not in allowed_ids:
+                reasons.append("filing_outside_monitor_window")
             if comparisons_only:
                 result["comparison"] = {
                     key: analysis.get(key) for key in (
