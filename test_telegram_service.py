@@ -149,7 +149,15 @@ def main():
 
     assert "ABC" in text
     assert "QoQ" in text and "YoY" in text
-    assert "Revenue/Sales" in text
+    assert text.count("• Revenue/Sales:") == 3
+    aliases = sample_analysis()
+    for section in ("qoq", "yoy", "latest"):
+        aliases[section]["revenue"] = aliases[section]["sales"]
+    assert service._build_message("ABC", aliases, sample_structured()) == text
+    for section in ("qoq", "yoy", "latest"):
+        del aliases[section]["sales"]
+    revenue_only = service._build_message("ABC", aliases, sample_structured())
+    assert revenue_only.count("• Revenue/Sales: 400") == 3
     assert "EBITDA" in text
     assert "Net Profit" in text
     assert "EPS" in text
