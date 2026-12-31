@@ -24,7 +24,8 @@ METRIC_LABELS = {
     "revenue": "Revenue/Sales",
     "ebitda": "EBITDA",
     "operating_profit": "Operating Profit",
-    "net_profit": "Net Profit",
+    "net_profit": "Total PAT (Net Profit)",
+    "parent_pat": "PAT attributable to parent owners",
     "basic_eps": "EPS",
     "diluted_eps": "Diluted EPS",
     "opm": "OPM (%)",
@@ -35,7 +36,8 @@ FINANCIAL_LABELS = {
     "sales": "Revenue/Sales",
     "revenue": "Revenue/Sales",
     "ebitda": "EBITDA",
-    "net_profit": "Net Profit",
+    "net_profit": "Total PAT (Net Profit)",
+    "parent_pat": "PAT attributable to parent owners",
     "basic_eps": "EPS",
     "opm": "OPM",
     "net_profit_margin": "Net Profit Margin",
@@ -249,6 +251,8 @@ class TelegramService:
         lines.append(f"📊 NSE AI Analysis | {display_name}{cap_suffix}")
         if analysis.get("basis"):
             lines.append(f"Reporting basis: {analysis['basis']}")
+        if latest.get("unit") == "crore" and latest.get("currency") == "INR":
+            lines.append("Amounts in ₹ crore, EPS in ₹, margins in %")
         if analysis.get("embedded_periods"):
             lines.append("Includes comparison figures from the latest filing.")
         lines.append("")
@@ -280,7 +284,7 @@ class TelegramService:
             lines.append("Current vs Previous Quarter")
         if qoq:
             lines.append("")
-            lines.extend(self._metric_lines(qoq))
+            lines.extend(self._metric_lines(qoq, latest))
         else:
             if not (latest_p and prev_p):
                 lines.append("  Not available (no consecutive quarter)")
@@ -299,7 +303,7 @@ class TelegramService:
             lines.append("Current vs Same Quarter Last Year")
         if yoy:
             lines.append("")
-            lines.extend(self._metric_lines(yoy))
+            lines.extend(self._metric_lines(yoy, latest))
         else:
             # Distinguish "no YoY data at all" from "YoY lookup exhausted"
             if analysis.get("yoy_search_exhausted"):
@@ -316,6 +320,10 @@ class TelegramService:
         else:
             lines.append("💰 Financials")
         lines.extend(self._financial_lines(latest))
+        if analysis.get("basis") == "Standalone" and latest.get("parent_pat") is None:
+            lines.append("• PAT attributable to parent owners: N/A (standalone)")
+        elif analysis.get("basis") == "Consolidated" and latest.get("parent_pat") is None:
+            lines.append("• PAT attributable to parent owners: unavailable")
         lines.append("")
 
         if not structured_analysis:
@@ -338,11 +346,13 @@ class TelegramService:
 
         return "\n".join(lines)
 
-    def _metric_lines(self, metrics: dict):
+    def _metric_lines(self, metrics: dict, latest_data=None):
         lines = []
 
         for key, item in metrics.items():
             if not isinstance(item, dict):
+                continue
+            if key == "revenue" and isinstance(metrics.get("sales"), dict):
                 continue
 
             label = METRIC_LABELS.get(key, key)
@@ -361,12 +371,16 @@ class TelegramService:
                 f"{_fmt_number(previous)} ({detail})"
             )
 
+        if (latest_data or {}).get("parent_pat") is not None and "parent_pat" not in metrics:
+            lines.append("• PAT attributable to parent owners: comparison unavailable")
         return lines
 
     def _financial_lines(self, latest: dict):
         lines = []
 
         for key, label in FINANCIAL_LABELS.items():
+            if key == "revenue" and latest.get("sales") is not None:
+                continue
             if key in latest and latest[key] is not None:
                 lines.append(f"• {label}: {_fmt_number(latest[key])}")
 
