@@ -1,4 +1,5 @@
 import calendar
+from decimal import Decimal, ROUND_HALF_UP
 import math
 import json
 from datetime import datetime
@@ -22,7 +23,7 @@ MONETARY_METRICS = frozenset({
     "sales", "revenue", "total_income", "other_income",
     "total_expenses", "employee_expense", "finance_cost",
     "depreciation", "profit_before_tax", "tax",
-    "ebitda", "operating_profit", "net_profit",
+    "ebitda", "operating_profit", "net_profit", "parent_pat",
 })
 EPS_METRICS = frozenset({"basic_eps", "diluted_eps"})
 # Any absolute monetary value above this is almost certainly raw INR.
@@ -43,6 +44,7 @@ GROWTH_METRICS = (
     "ebitda",
     "operating_profit",
     "net_profit",
+    "parent_pat",
     "basic_eps",
     "diluted_eps",
 )
@@ -52,6 +54,21 @@ MARGIN_METRICS = (
     "opm",
     "net_profit_margin",
 )
+
+
+def _display(value):
+    """Round only at the report boundary, after computing changes."""
+    return float(Decimal(str(value)).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _snapshot(data):
+    return {
+        key: _display(value) if isinstance(value, float) and key in REPORT_METRICS else value
+        for key, value in data.items()
+    } if data else data
+
+
+REPORT_METRICS = MONETARY_METRICS.union(EPS_METRICS, MARGIN_METRICS, {"interest_earned"})
 
 
 class FinancialAnalysisService:
@@ -168,7 +185,7 @@ class FinancialAnalysisService:
         if isinstance(financial_data, dict) and financial_data.get("conversion_factor") == CRORE:
             return value
         if metric in MONETARY_METRICS and abs(value) > _RAW_THRESHOLD:
-            return round(value / CRORE, 2)
+            return value / CRORE
         return value
 
     @staticmethod
@@ -249,14 +266,12 @@ class FinancialAnalysisService:
             growth_percent = None
 
             if previous > 0:
-                growth_percent = round(
-                    ((current - previous) / previous) * 100,
-                    2
-                )
+                base = Decimal(str(previous))
+                growth_percent = _display((Decimal(str(current)) - base) * 100 / base)
 
             comparison[metric] = {
-                "latest": current,
-                "previous": previous,
+                "latest": _display(current),
+                "previous": _display(previous),
                 "growth_percent": growth_percent,
             }
 
@@ -269,9 +284,9 @@ class FinancialAnalysisService:
                 continue
 
             comparison[metric] = {
-                "latest": current,
-                "previous": previous,
-                "change": round(current - previous, 2),
+                "latest": _display(current),
+                "previous": _display(previous),
+                "change": _display(Decimal(str(current)) - Decimal(str(previous))),
             }
 
         return comparison
@@ -885,9 +900,9 @@ class FinancialAnalysisService:
                 if yoy else {}
             ),
 
-            "latest": latest_data,
-            "previous": previous_data,
-            "same_quarter_last_year": yoy_data,
+            "latest": _snapshot(latest_data),
+            "previous": _snapshot(previous_data),
+            "same_quarter_last_year": _snapshot(yoy_data),
 
             "latest_raw_data": latest["result"].raw_data or {},
 
