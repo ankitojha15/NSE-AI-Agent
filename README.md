@@ -2,6 +2,8 @@
 
 Automated earnings analysis for NSE-listed companies.
 
+[Architecture diagram and code guide](docs/architecture.md)
+
 The system reads NSE integrated filings, parses XBRL data, computes QoQ and YoY comparisons, generates an AI analysis, stores results in MySQL and Qdrant, and sends reports to Telegram.
 
 ## What it does
@@ -138,7 +140,17 @@ Endpoints:
 
 ## Scheduler
 
-Configure the AI provider and optional integrations first. The scheduler starts immediately. It reuses saved AI results for identical financial inputs and checks Telegram delivery by filing ID.
+Configure the Telegram bot, chat, database and AI provider. Apply migrations before starting. The scheduler is a separate foreground process. Keep it running on an awake host. Running the API or comparison export does not turn on monitoring.
+
+The first successful poll saves its start time in MySQL (`result_monitor.activated_ist`) and sends nothing. Subsequent polls check NSE every 10 minutes by default. Restarts preserve the original cutoff. The monitor uses the NSE broadcast timestamp in India time, never the date a row was imported.
+
+- Only new originals for the most recently completed calendar quarter can start an alert. A pre-launch release remains silent even when revised or imported later.
+- The monitor sends one report per symbol per quarter. A revision can replace a pending original on the same basis. A second reporting basis or revision after delivery does not generate an additional message.
+- Incomplete or flagged comparisons stay silent. Pending results and failed sends are rechecked while they remain in the active reporting quarter and feed. Results published during downtime may be sent on restart within that window.
+- A MySQL advisory lock prevents overlapping scheduler polls. Telegram delivery is recorded after confirmation. A crash or lost acknowledgment between sending and recording can still cause a repeat.
+- Check `logs/nse_scheduler.log` for `MONITOR | baseline saved`, `AUTOMATED PIPELINE COMPLETED` and `TELEGRAM NOTIFY`. The manual sample sender is separate and intentionally sends saved results.
+
+Start monitoring only when ready.
 
 ```bash
 python -m app.scheduler.nse_scheduler
@@ -156,5 +168,5 @@ Run the focused suite with SQLite and mocked external services. Some other top-l
 
 ```bash
 python -m pip install pytest httpx
-DATABASE_URL=sqlite:// python -m pytest -q test_report_quality.py test_quarter_reporting.py test_pipeline.py test_feed_sync.py test_correction_phase.py
+DATABASE_URL=sqlite:// python -m pytest -q test_report_quality.py test_quarter_reporting.py test_pipeline.py test_feed_sync.py test_correction_phase.py test_result_monitor.py
 ```
